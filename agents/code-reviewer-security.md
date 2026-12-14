@@ -65,6 +65,7 @@ Review code changes for these security concerns in priority order. In multi-tena
 - **Path traversal:** `open(path)` / `os.path.join(base, user_input)` where `user_input` may contain `..` or be absolute.
 - **Template injection:** user input rendered as a Jinja/Django template (not just inside one).
 - **XSS:** unsafe HTML-injection sinks in React/Vue, `mark_safe`, `format_html` with unescaped input, or rendering of user-controlled HTML/Markdown without sanitization.
+- **Requests from rendered content:** an image, embed, or iframe URL that one user supplies and other users' browsers load. Each viewer's browser requests a host the author chose. That request reveals the viewer's IP address, works as a tracking pixel, and can probe internal addresses. HTML sanitizers allow a plain `<img src>` or markdown image. Sanitizing does not stop it. Check whether the renderer limits images to trusted hosts or shows them as links.
 - **Unsafe deserialization:** Python's binary object-graph deserializer on untrusted bytes; YAML loader that allows arbitrary Python tags; custom JSON revivers that instantiate classes by name.
 - **Other injection:** LDAP, XML, NoSQL, expression-language injection.
 
