@@ -515,9 +515,9 @@ setup() {
 
 # Put a gh executable on PATH that answers every call main makes for PR 9.
 # GH_STUB_HEAD_OID and GH_STUB_BASE_OID override the head and base commits in
-# the metadata. When GH_STUB_HINT is set, every call that succeeds also prints gh 2.105.0's
-# polling hint on stderr. GH_STUB_FAIL_SITES lists the calls that print
-# GH_STUB_FAIL_TEXT on stderr and exit 1 instead.
+# the metadata. When GH_STUB_HINT is set, every call that succeeds also prints
+# gh 2.105.0's polling hint on stderr. GH_STUB_FAIL_SITES lists the calls that
+# print GH_STUB_FAIL_TEXT on stderr and exit 1 instead.
 # Sites: metadata, diff, reviews, conversation, inline, threads, other.
 install_pr_context_gh_stub() {
     GH_STUB_HINT_FILE="$PROJECT_ROOT/tests/fixtures/gh-hint.txt"
@@ -639,9 +639,10 @@ PR_CONTEXT_TOO_MANY_FILES="Could not find pull request diff: HTTP 406: Sorry, th
 PullRequest.diff too_large"
 
 # Build a bare "remote" whose main branch moves on after the PR branches off,
-# with the PR head at refs/pull/9/head, and clone it to $BATS_TEST_TMPDIR/clone.
-# The clone has only main, so the fallback has to fetch the PR head. Sets
-# PR_BASE_OID, PR_HEAD_OID, and PR_BRANCH_POINT_OID.
+# with the PR head at refs/pull/9/head, and clone it to $BATS_TEST_TMPDIR/clone
+# with any extra `git clone` flags passed as arguments. The clone has only main,
+# so the fallback has to fetch the PR head. Sets PR_BASE_OID, PR_HEAD_OID, and
+# PR_BRANCH_POINT_OID.
 make_pr_remote_and_clone() {
     local remote="$BATS_TEST_TMPDIR/remote.git" work="$BATS_TEST_TMPDIR/work"
     git init --quiet --bare --initial-branch=main "$remote"
@@ -665,16 +666,22 @@ make_pr_remote_and_clone() {
     PR_BASE_OID=$(git -C "$work" rev-parse HEAD)
 
     git -C "$work" push --quiet "$remote" main "widget:refs/pull/9/head"
-    git clone --quiet --no-local "$remote" "$BATS_TEST_TMPDIR/clone"
+    git clone --quiet "$@" "file://$remote" "$BATS_TEST_TMPDIR/clone"
     ! git -C "$BATS_TEST_TMPDIR/clone" cat-file -e "${PR_HEAD_OID}^{commit}"
+}
+
+# Install the gh stub so that `gh pr diff` refuses the PR as too large. The
+# metadata names the commits that make_pr_remote_and_clone set.
+stub_diff_too_many_files() {
+    install_pr_context_gh_stub
+    export GH_STUB_FAIL_SITES="diff"
+    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
+    export GH_STUB_HEAD_OID="${PR_HEAD_OID:-}" GH_STUB_BASE_OID="${PR_BASE_OID:-}"
 }
 
 @test "pr-context.sh: main builds the diff with git when GitHub refuses a PR over 300 files" {
     make_pr_remote_and_clone
-    install_pr_context_gh_stub
-    export GH_STUB_FAIL_SITES="diff"
-    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
-    export GH_STUB_HEAD_OID="$PR_HEAD_OID" GH_STUB_BASE_OID="$PR_BASE_OID"
+    stub_diff_too_many_files
     git -C "$BATS_TEST_TMPDIR/clone" config diff.noprefix true
     git -C "$BATS_TEST_TMPDIR/clone" config diff.context 0
     # origin/main lags the remote, so a fetch that updates remote-tracking
@@ -700,9 +707,7 @@ make_pr_remote_and_clone() {
 }
 
 @test "pr-context.sh: the git fallback fails outside a clone" {
-    install_pr_context_gh_stub
-    export GH_STUB_FAIL_SITES="diff"
-    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
+    stub_diff_too_many_files
     mkdir "$BATS_TEST_TMPDIR/not-a-repo"
     cd "$BATS_TEST_TMPDIR/not-a-repo"
     export GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR"
@@ -718,10 +723,8 @@ make_pr_remote_and_clone() {
     # In a clone of another repo, pull/9/head is some other PR. The commits
     # from the metadata are then missing even though the fetch succeeds.
     make_pr_remote_and_clone
-    install_pr_context_gh_stub
-    export GH_STUB_FAIL_SITES="diff"
-    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
-    export GH_STUB_HEAD_OID="1111111111111111111111111111111111111111" GH_STUB_BASE_OID="$PR_BASE_OID"
+    stub_diff_too_many_files
+    export GH_STUB_HEAD_OID="1111111111111111111111111111111111111111"
 
     cd "$BATS_TEST_TMPDIR/clone"
     run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
@@ -734,10 +737,7 @@ make_pr_remote_and_clone() {
 @test "pr-context.sh: the git fallback fails when origin has no head for the PR" {
     make_pr_remote_and_clone
     git --git-dir="$BATS_TEST_TMPDIR/remote.git" update-ref -d refs/pull/9/head
-    install_pr_context_gh_stub
-    export GH_STUB_FAIL_SITES="diff"
-    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
-    export GH_STUB_HEAD_OID="$PR_HEAD_OID" GH_STUB_BASE_OID="$PR_BASE_OID"
+    stub_diff_too_many_files
 
     cd "$BATS_TEST_TMPDIR/clone"
     run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
@@ -747,13 +747,8 @@ make_pr_remote_and_clone() {
 }
 
 @test "pr-context.sh: the git fallback names a shallow clone when it finds no merge base" {
-    make_pr_remote_and_clone
-    rm -rf "$BATS_TEST_TMPDIR/clone"
-    git clone --quiet --depth=1 "file://$BATS_TEST_TMPDIR/remote.git" "$BATS_TEST_TMPDIR/clone"
-    install_pr_context_gh_stub
-    export GH_STUB_FAIL_SITES="diff"
-    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
-    export GH_STUB_HEAD_OID="$PR_HEAD_OID" GH_STUB_BASE_OID="$PR_BASE_OID"
+    make_pr_remote_and_clone --depth=1
+    stub_diff_too_many_files
 
     cd "$BATS_TEST_TMPDIR/clone"
     run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'

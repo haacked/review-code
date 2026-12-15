@@ -152,6 +152,7 @@ has_commits() {
 build_pr_diff_with_git() {
     local pr_number="$1" repo_spec="$2" head_oid="$3" base_oid="$4" base_ref="$5"
     local oid_pattern='^[0-9a-f]{40}$'
+    local refused="GitHub refuses the diff for #${pr_number} because it changes more than 300 files"
 
     if [[ ! "${head_oid}" =~ ${oid_pattern} || ! "${base_oid}" =~ ${oid_pattern} ]]; then
         error "Cannot build the diff for #${pr_number} with git: the PR metadata has no valid head and base commits"
@@ -160,7 +161,7 @@ build_pr_diff_with_git() {
 
     local clone
     if ! clone=$(git rev-parse --show-toplevel 2> /dev/null); then
-        error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files. Run the review from a clone of ${repo_spec} so the diff can be built with git."
+        error "${refused}. Run the review from a clone of ${repo_spec} so the diff can be built with git."
         return 1
     fi
 
@@ -169,11 +170,11 @@ build_pr_diff_with_git() {
         if ! fetch_err=$(git -C "${clone}" fetch --quiet --no-tags --no-write-fetch-head \
             --no-recurse-submodules --refmap= origin \
             "refs/pull/${pr_number}/head" "refs/heads/${base_ref}" 2>&1); then
-            error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files, and git could not fetch the PR from origin in ${clone}: ${fetch_err}. Run the review from a clone of ${repo_spec}."
+            error "${refused}, and git could not fetch the PR from origin in ${clone}: ${fetch_err}. Run the review from a clone of ${repo_spec}."
             return 1
         fi
         if ! has_commits "${clone}" "${head_oid}" "${base_oid}"; then
-            error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files, and its commits ${base_oid} and ${head_oid} are not in ${clone} after fetching from origin. Run the review from a clone of ${repo_spec}, and rerun it if the PR was just pushed to."
+            error "${refused}, and its commits ${base_oid} and ${head_oid} are not in ${clone} after fetching from origin. Run the review from a clone of ${repo_spec}, and rerun it if the PR was just pushed to."
             return 1
         fi
     fi
@@ -183,11 +184,11 @@ build_pr_diff_with_git() {
         if [[ "$(git -C "${clone}" rev-parse --is-shallow-repository 2> /dev/null)" == "true" ]]; then
             shallow_hint=" ${clone} is a shallow clone, so it lacks the history to find one."
         fi
-        error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files, and git found no merge base of ${base_oid} and ${head_oid}.${shallow_hint} Run the review from a full clone of ${repo_spec}."
+        error "${refused}, and git found no merge base of ${base_oid} and ${head_oid}.${shallow_hint} Run the review from a full clone of ${repo_spec}."
         return 1
     fi
 
-    warning "GitHub refuses the diff for #${pr_number} because it changes more than 300 files. Building it with git in ${clone}."
+    warning "${refused}. Building it with git in ${clone}."
 
     # The explicit format flags keep user git config (diff.noprefix,
     # diff.context, diff.submodule, color.ui and similar) out of the diff.
@@ -437,9 +438,7 @@ main() {
             error "Failed to fetch PR diff for #${pr_number}: $(< "${gh_stderr}")"
             exit 1
         fi
-        if ! diff=$(build_pr_diff_with_git "${pr_number}" "${repo_spec}" "${head_sha}" "${base_sha}" "${base_ref}"); then
-            exit 1
-        fi
+        diff=$(build_pr_diff_with_git "${pr_number}" "${repo_spec}" "${head_sha}" "${base_sha}" "${base_ref}") || exit 1
     fi
 
     # Extract and fetch linked issues from PR body
