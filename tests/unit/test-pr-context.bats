@@ -514,7 +514,8 @@ setup() {
 # =============================================================================
 
 # Put a gh executable on PATH that answers every call main makes for PR 9.
-# When GH_STUB_HINT is set, every call that succeeds also prints gh 2.105.0's
+# GH_STUB_HEAD_OID and GH_STUB_BASE_OID override the head and base commits in
+# the metadata. When GH_STUB_HINT is set, every call that succeeds also prints gh 2.105.0's
 # polling hint on stderr. GH_STUB_FAIL_SITES lists the calls that print
 # GH_STUB_FAIL_TEXT on stderr and exit 1 instead.
 # Sites: metadata, diff, reviews, conversation, inline, threads, other.
@@ -543,7 +544,10 @@ fi
 
 case "$site" in
     metadata)
-        echo '{"number":9,"title":"Add widget","body":"Adds a widget.","url":"https://github.com/owner/repo/pull/9","author":{"login":"alice"},"headRefName":"widget","headRefOid":"0123456789abcdef0123456789abcdef01234567","baseRefName":"main","state":"OPEN","isCrossRepository":false}'
+        jq -nc \
+            --arg head "${GH_STUB_HEAD_OID:-0123456789abcdef0123456789abcdef01234567}" \
+            --arg base "${GH_STUB_BASE_OID:-89abcdef0123456789abcdef0123456789abcdef}" \
+            '{"number":9,"title":"Add widget","body":"Adds a widget.","url":"https://github.com/owner/repo/pull/9","author":{"login":"alice"},"headRefName":"widget","headRefOid":$head,"baseRefName":"main","baseRefOid":$base,"state":"OPEN","isCrossRepository":false}'
         ;;
     diff)
         printf '%s\n' 'diff --git a/f.py b/f.py' '--- a/f.py' '+++ b/f.py' '@@ -1 +1 @@' '-old' '+new'
@@ -625,4 +629,136 @@ PR_CONTEXT_STUB_DIFF=$'diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1 +
     [ "$status" -eq 1 ]
     [[ "$stderr" == *"Failed to fetch PR diff for #9"* ]]
     [[ "$stderr" == *"the diff exceeded the maximum number of lines"* ]]
+}
+
+# =============================================================================
+# GitHub refuses the diff of a PR that changes more than 300 files
+# =============================================================================
+
+PR_CONTEXT_TOO_MANY_FILES="Could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300). Consider using 'List pull requests files' API or locally cloning the repository instead. (https://api.github.com/repos/owner/repo/pulls/9)
+PullRequest.diff too_large"
+
+# Build a bare "remote" whose main branch moves on after the PR branches off,
+# with the PR head at refs/pull/9/head, and clone it to $BATS_TEST_TMPDIR/clone.
+# The clone has only main, so the fallback has to fetch the PR head. Sets
+# PR_BASE_OID, PR_HEAD_OID, and PR_BRANCH_POINT_OID.
+make_pr_remote_and_clone() {
+    local remote="$BATS_TEST_TMPDIR/remote.git" work="$BATS_TEST_TMPDIR/work"
+    git init --quiet --bare --initial-branch=main "$remote"
+    git init --quiet --initial-branch=main "$work"
+    git -C "$work" config user.email test@example.com
+    git -C "$work" config user.name Test
+    printf 'one\n' > "$work/a.txt"
+    printf 'base\n' > "$work/b.txt"
+    git -C "$work" add . && git -C "$work" commit --quiet -m base
+    PR_BRANCH_POINT_OID=$(git -C "$work" rev-parse HEAD)
+
+    git -C "$work" checkout --quiet -b widget
+    printf 'two\n' > "$work/a.txt"
+    printf 'new\n' > "$work/c.txt"
+    git -C "$work" add . && git -C "$work" commit --quiet -m widget
+    PR_HEAD_OID=$(git -C "$work" rev-parse HEAD)
+
+    git -C "$work" checkout --quiet main
+    printf 'moved on\n' > "$work/b.txt"
+    git -C "$work" commit --quiet -am "main moves on"
+    PR_BASE_OID=$(git -C "$work" rev-parse HEAD)
+
+    git -C "$work" push --quiet "$remote" main "widget:refs/pull/9/head"
+    git clone --quiet --no-local "$remote" "$BATS_TEST_TMPDIR/clone"
+    ! git -C "$BATS_TEST_TMPDIR/clone" cat-file -e "${PR_HEAD_OID}^{commit}"
+}
+
+@test "pr-context.sh: main builds the diff with git when GitHub refuses a PR over 300 files" {
+    make_pr_remote_and_clone
+    install_pr_context_gh_stub
+    export GH_STUB_FAIL_SITES="diff"
+    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
+    export GH_STUB_HEAD_OID="$PR_HEAD_OID" GH_STUB_BASE_OID="$PR_BASE_OID"
+    git -C "$BATS_TEST_TMPDIR/clone" config diff.noprefix true
+    git -C "$BATS_TEST_TMPDIR/clone" config diff.context 0
+    # origin/main lags the remote, so a fetch that updates remote-tracking
+    # branches would move it.
+    git -C "$BATS_TEST_TMPDIR/clone" update-ref refs/remotes/origin/main "$PR_BRANCH_POINT_OID"
+    local refs_before
+    refs_before=$(git -C "$BATS_TEST_TMPDIR/clone" for-each-ref)
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
+
+    [ "$status" -eq 0 ]
+    [ "$(git -C "$BATS_TEST_TMPDIR/clone" for-each-ref)" = "$refs_before" ]
+    [ ! -e "$(git -C "$BATS_TEST_TMPDIR/clone" rev-parse --git-path FETCH_HEAD)" ]
+    [[ "$stderr" == *"changes more than 300 files"* ]]
+    local expected
+    expected=$(git -C "$BATS_TEST_TMPDIR/work" -c diff.noprefix=false -c diff.context=3 diff --no-color "$PR_BRANCH_POINT_OID" "$PR_HEAD_OID")
+    [[ "$expected" == *"@@ -1 +1 @@"* ]]
+    [[ "$expected" == *"diff --git a/a.txt b/a.txt"* ]]
+    [[ "$expected" == *"diff --git a/c.txt b/c.txt"* ]]
+    [[ "$expected" != *"b.txt"* ]]
+    echo "$output" | jq -e --arg diff "$expected"$'\n' '.diff == $diff and .head_sha != ""'
+}
+
+@test "pr-context.sh: the git fallback fails outside a clone" {
+    install_pr_context_gh_stub
+    export GH_STUB_FAIL_SITES="diff"
+    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
+    mkdir "$BATS_TEST_TMPDIR/not-a-repo"
+    cd "$BATS_TEST_TMPDIR/not-a-repo"
+    export GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR"
+
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"changes more than 300 files"* ]]
+    [[ "$stderr" == *"Run the review from a clone of owner/repo"* ]]
+}
+
+@test "pr-context.sh: the git fallback fails when the clone holds a different PR head" {
+    # In a clone of another repo, pull/9/head is some other PR. The commits
+    # from the metadata are then missing even though the fetch succeeds.
+    make_pr_remote_and_clone
+    install_pr_context_gh_stub
+    export GH_STUB_FAIL_SITES="diff"
+    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
+    export GH_STUB_HEAD_OID="1111111111111111111111111111111111111111" GH_STUB_BASE_OID="$PR_BASE_OID"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"1111111111111111111111111111111111111111 are not in"* ]]
+    [[ "$output" == "" ]]
+}
+
+@test "pr-context.sh: the git fallback fails when origin has no head for the PR" {
+    make_pr_remote_and_clone
+    git --git-dir="$BATS_TEST_TMPDIR/remote.git" update-ref -d refs/pull/9/head
+    install_pr_context_gh_stub
+    export GH_STUB_FAIL_SITES="diff"
+    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
+    export GH_STUB_HEAD_OID="$PR_HEAD_OID" GH_STUB_BASE_OID="$PR_BASE_OID"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"git could not fetch the PR from origin"* ]]
+}
+
+@test "pr-context.sh: the git fallback names a shallow clone when it finds no merge base" {
+    make_pr_remote_and_clone
+    rm -rf "$BATS_TEST_TMPDIR/clone"
+    git clone --quiet --depth=1 "file://$BATS_TEST_TMPDIR/remote.git" "$BATS_TEST_TMPDIR/clone"
+    install_pr_context_gh_stub
+    export GH_STUB_FAIL_SITES="diff"
+    export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
+    export GH_STUB_HEAD_OID="$PR_HEAD_OID" GH_STUB_BASE_OID="$PR_BASE_OID"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"found no merge base"* ]]
+    [[ "$stderr" == *"is a shallow clone"* ]]
 }

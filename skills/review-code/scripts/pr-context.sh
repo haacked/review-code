@@ -109,7 +109,7 @@ fetch_pr_metadata() {
         gh_cmd+=(--repo "${repo_spec}")
     fi
 
-    "${gh_cmd[@]}" --json number,title,body,url,author,headRefName,headRefOid,baseRefName,state,isCrossRepository
+    "${gh_cmd[@]}" --json number,title,body,url,author,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository
 }
 
 # Fetch PR diff
@@ -124,6 +124,78 @@ fetch_pr_diff() {
     fi
 
     "${gh_cmd[@]}"
+}
+
+# GitHub refuses `gh pr diff` with HTTP 406 for a PR that changes more than
+# 300 files. Its message contains this text.
+TOO_MANY_FILES_ERROR="exceeded the maximum number of files"
+
+# Succeeds when the repo at $1 has every commit named in the later arguments.
+has_commits() {
+    local clone="$1" oid
+    shift
+    for oid in "$@"; do
+        git -C "${clone}" cat-file -e "${oid}^{commit}" 2> /dev/null || return 1
+    done
+}
+
+# Build the PR diff with git in the current clone, for when GitHub refuses to
+# serve it. The fetch writes only objects, because the clone can be a checkout
+# that another process is working in. --refmap= stops git from updating the
+# remote-tracking branch that origin's configured refspec maps the base to.
+# The commit check afterward is what proves the clone holds this PR: in a
+# clone of another repo, pull/<n>/head is some other PR, and its commits do
+# not match the OIDs from the PR metadata.
+# Args: $1 = PR number, $2 = owner/repo, $3 = head OID, $4 = base OID,
+#       $5 = base branch name
+# Output: the unified diff of base...head, the same merge-base diff GitHub serves
+build_pr_diff_with_git() {
+    local pr_number="$1" repo_spec="$2" head_oid="$3" base_oid="$4" base_ref="$5"
+    local oid_pattern='^[0-9a-f]{40}$'
+
+    if [[ ! "${head_oid}" =~ ${oid_pattern} || ! "${base_oid}" =~ ${oid_pattern} ]]; then
+        error "Cannot build the diff for #${pr_number} with git: the PR metadata has no valid head and base commits"
+        return 1
+    fi
+
+    local clone
+    if ! clone=$(git rev-parse --show-toplevel 2> /dev/null); then
+        error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files. Run the review from a clone of ${repo_spec} so the diff can be built with git."
+        return 1
+    fi
+
+    if ! has_commits "${clone}" "${head_oid}" "${base_oid}"; then
+        local fetch_err
+        if ! fetch_err=$(git -C "${clone}" fetch --quiet --no-tags --no-write-fetch-head \
+            --no-recurse-submodules --refmap= origin \
+            "refs/pull/${pr_number}/head" "refs/heads/${base_ref}" 2>&1); then
+            error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files, and git could not fetch the PR from origin in ${clone}: ${fetch_err}. Run the review from a clone of ${repo_spec}."
+            return 1
+        fi
+        if ! has_commits "${clone}" "${head_oid}" "${base_oid}"; then
+            error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files, and its commits ${base_oid} and ${head_oid} are not in ${clone} after fetching from origin. Run the review from a clone of ${repo_spec}, and rerun it if the PR was just pushed to."
+            return 1
+        fi
+    fi
+
+    if ! git -C "${clone}" merge-base "${base_oid}" "${head_oid}" > /dev/null 2>&1; then
+        local shallow_hint=""
+        if [[ "$(git -C "${clone}" rev-parse --is-shallow-repository 2> /dev/null)" == "true" ]]; then
+            shallow_hint=" ${clone} is a shallow clone, so it lacks the history to find one."
+        fi
+        error "GitHub refuses the diff for #${pr_number} because it changes more than 300 files, and git found no merge base of ${base_oid} and ${head_oid}.${shallow_hint} Run the review from a full clone of ${repo_spec}."
+        return 1
+    fi
+
+    warning "GitHub refuses the diff for #${pr_number} because it changes more than 300 files. Building it with git in ${clone}."
+
+    # The explicit format flags keep user git config (diff.noprefix,
+    # diff.context, diff.submodule, color.ui and similar) out of the diff.
+    # Reviewers anchor comments on its lines, so its hunks must match the
+    # three lines of context that GitHub's diff has.
+    git -C "${clone}" --no-pager diff --no-color --no-ext-diff --no-textconv \
+        --src-prefix=a/ --dst-prefix=b/ -U3 --inter-hunk-context=0 \
+        --submodule=short --ignore-submodules=none "${base_oid}...${head_oid}"
 }
 
 # Fetch PR conversation comments (main discussion thread)
@@ -316,12 +388,6 @@ main() {
         exit 1
     fi
 
-    local diff
-    if ! diff=$(fetch_pr_diff "${pr_number}" "${repo_spec}" 2> "${gh_stderr}"); then
-        error "Failed to fetch PR diff for #${pr_number}: $(< "${gh_stderr}")"
-        exit 1
-    fi
-
     # Extract fields from metadata JSON
     local title
     title=$(echo "${metadata}" | jq -r '.title')
@@ -341,6 +407,8 @@ main() {
     is_fork=$(echo "${metadata}" | jq -r '.isCrossRepository // false')
     local head_sha
     head_sha=$(echo "${metadata}" | jq -r '.headRefOid // ""')
+    local base_sha
+    base_sha=$(echo "${metadata}" | jq -r '.baseRefOid // ""')
 
     # Extract org/repo from URL if not already set
     if [[ -z "${org}" ]]; then
@@ -361,6 +429,17 @@ main() {
     # Rebuild repo_spec now that we have org/repo
     if [[ -z "${repo_spec}" && -n "${org}" && -n "${repo}" ]]; then
         repo_spec="${org}/${repo}"
+    fi
+
+    local diff
+    if ! diff=$(fetch_pr_diff "${pr_number}" "${repo_spec}" 2> "${gh_stderr}"); then
+        if ! grep -qF "${TOO_MANY_FILES_ERROR}" "${gh_stderr}"; then
+            error "Failed to fetch PR diff for #${pr_number}: $(< "${gh_stderr}")"
+            exit 1
+        fi
+        if ! diff=$(build_pr_diff_with_git "${pr_number}" "${repo_spec}" "${head_sha}" "${base_sha}" "${base_ref}"); then
+            exit 1
+        fi
     fi
 
     # Extract and fetch linked issues from PR body
