@@ -139,9 +139,10 @@ has_commits() {
     done
 }
 
-# Succeeds when git can build the PR diff in the repo at $1: the repo has full
-# history, holds both commits after fetching each one it lacks from origin, and
-# finds a merge base for them. Otherwise warns with the reason.
+# Succeeds when the repo at $1 can give the PR's diff as GitHub computes it:
+# the repo has full history, holds both commits after fetching each one it
+# lacks from origin, finds a merge base for them, and gives no changed path a
+# diff attribute. Otherwise warns with the reason.
 #
 # The fetch writes only objects, because the repo can be a checkout that
 # another process is working in. --refmap= stops git from updating the
@@ -156,9 +157,11 @@ can_build_pr_diff() {
 
     # A shallow boundary can hide the real merge base while git still finds an
     # older one, and the diff then holds changes that are not the PR's.
+    # Stderr stays out of the answer, because GIT_TRACE writes to it when the
+    # command succeeds.
     local shallow
-    if ! shallow=$(git -C "${clone}" rev-parse --is-shallow-repository 2>&1); then
-        warning "git cannot open ${clone}: ${shallow}"
+    if ! shallow=$(git -C "${clone}" rev-parse --is-shallow-repository 2> /dev/null); then
+        warning "git cannot open ${clone}: $(git -C "${clone}" rev-parse --is-shallow-repository 2>&1 > /dev/null)"
         return 1
     fi
     if [[ "${shallow}" != "false" ]]; then
@@ -186,14 +189,69 @@ can_build_pr_diff() {
         warning "git found no merge base of ${base_oid} and ${head_oid} in ${clone}"
         return 1
     fi
+
+    # GitHub's diff applies no attributes. A rule such as "*.lock -diff" turns
+    # a file's hunks into a "Binary files differ" line, and "diff=csharp"
+    # changes its hunk headers. Git cannot be told to ignore the repo's
+    # info/attributes file, or a checked-out .gitattributes before git 2.41.
+    # check-attr reads the same attribute sources that git_pr_diff reads.
+    local diff_attrs
+    if ! diff_attrs=$(git_with_pr_diff_attrs "${clone}" diff --name-only -z --no-renames "${base_oid}...${head_oid}" \
+        | git_with_pr_diff_attrs "${clone}" check-attr -z --stdin diff | tr '\0' '\n' | awk 'NR % 3 == 0'); then
+        warning "git could not read the diff attributes of the PR's files in ${clone}"
+        return 1
+    fi
+    if grep -qvx unspecified <<< "${diff_attrs}"; then
+        warning "${clone} sets a diff attribute on a file the PR changes, which changes the diff from GitHub's"
+        return 1
+    fi
+}
+
+# Run git in the repo at $1 with the remaining arguments. Git reads attributes
+# only from the repo's info/attributes file. GIT_ATTR_SOURCE names git's empty
+# tree, so git reads no checked-out .gitattributes and no attr.tree. Git before
+# 2.41 ignores GIT_ATTR_SOURCE and still reads the checked-out .gitattributes.
+git_with_pr_diff_attrs() {
+    local clone="$1"
+    shift
+    GIT_ATTR_NOSYSTEM=1 GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
+        git -C "${clone}" -c core.attributesFile=/dev/null "$@"
+}
+
+# Print the diff of base...head in the repo at $1, the same merge-base diff
+# GitHub serves. Warns and fails when git cannot build it.
+#
+# The flags, config values, and environment keep user git settings
+# (diff.noprefix, diff.context, diff.algorithm, diff.renames, diff.renameLimit,
+# color.ui, diff.orderFile, core.abbrev, GIT_DIFF_OPTS, attribute files and
+# similar) out of the diff. Reviewers anchor comments on its lines, so its
+# hunks must match the hunks in GitHub's diff. That diff uses git's default
+# algorithm and three lines of context, and applies no attributes. -l1000 is
+# git's default diff.renameLimit. 512m is git's default core.bigFileThreshold,
+# above which git treats a file as binary.
+# Args: $1 = repo path, $2 = base OID, $3 = head OID
+git_pr_diff() {
+    local clone="$1" base_oid="$2" head_oid="$3"
+
+    if ! GIT_DIFF_OPTS='' git_with_pr_diff_attrs "${clone}" \
+        -c core.bigFileThreshold=512m -c core.quotePath=true -c core.abbrev=auto -c diff.suppressBlankEmpty=false \
+        --no-pager diff --no-color --no-ext-diff --no-textconv \
+        --src-prefix=a/ --dst-prefix=b/ -U3 --inter-hunk-context=0 \
+        --diff-algorithm=default --indent-heuristic --find-renames -l1000 \
+        --submodule=short --ignore-submodules=none -O/dev/null \
+        "${base_oid}...${head_oid}"; then
+        warning "git could not build the diff in ${clone}"
+        return 1
+    fi
 }
 
 # Build the PR diff with git, for when GitHub refuses to serve it. Tries the
 # clone that repos.conf maps to owner/repo, then the repo of the current
-# directory, and uses the first where can_build_pr_diff succeeds.
+# directory, and prints the diff from the first where can_build_pr_diff and
+# git_pr_diff both succeed.
 # Args: $1 = PR number, $2 = owner/repo, $3 = head OID, $4 = base OID,
 #       $5 = base branch name
-# Output: the unified diff of base...head, the same merge-base diff GitHub serves
+# Output: the unified diff of base...head
 build_pr_diff_with_git() {
     local pr_number="$1" repo_spec="$2" head_oid="$3" base_oid="$4" base_ref="$5"
     local oid_pattern='^[0-9a-f]{40}$'
@@ -214,37 +272,24 @@ build_pr_diff_with_git() {
         current=""
     fi
 
-    local clone="" candidate
+    # A graft or a replace ref gives a commit parents that it does not record,
+    # which moves the merge base. The empty GIT_GRAFT_FILE also keeps git from
+    # reading the info/grafts file of the repo.
+    local -x GIT_GRAFT_FILE='' GIT_NO_REPLACE_OBJECTS=1
+
+    local candidate diff
     for candidate in "${mapped}" "${current}"; do
-        if [[ -n "${candidate}" ]] && can_build_pr_diff "${candidate}" "${pr_number}" "${head_oid}" "${base_oid}" "${base_ref}"; then
-            clone="${candidate}"
-            break
+        [[ -n "${candidate}" ]] || continue
+        can_build_pr_diff "${candidate}" "${pr_number}" "${head_oid}" "${base_oid}" "${base_ref}" || continue
+        warning "${refused}. Building it with git in ${candidate}."
+        if diff=$(git_pr_diff "${candidate}" "${base_oid}" "${head_oid}"); then
+            printf '%s\n' "${diff}"
+            return 0
         fi
     done
-    if [[ -z "${clone}" ]]; then
-        error "${refused}, and git could not build it locally. Run the review from a full clone of ${repo_spec}, or map ${repo_spec} to one in repos.conf, and rerun it if the PR was just pushed to."
-        return 1
-    fi
 
-    warning "${refused}. Building it with git in ${clone}."
-
-    # The flags, config values, and environment below keep user git settings
-    # (diff.noprefix, diff.context, diff.algorithm, diff.renames,
-    # diff.renameLimit, color.ui, diff.orderFile, GIT_DIFF_OPTS, a personal
-    # attributes file and similar) out of the diff. Reviewers anchor comments
-    # on its lines, so its hunks must match the hunks in GitHub's diff. That
-    # diff uses git's default algorithm and three lines of context. -l1000 is
-    # git's default diff.renameLimit. 512m is git's default
-    # core.bigFileThreshold, above which git treats a file as binary. Nothing
-    # here overrides the clone's own .git/info/attributes.
-    GIT_DIFF_OPTS='' GIT_ATTR_NOSYSTEM=1 git -C "${clone}" \
-        -c core.bigFileThreshold=512m -c core.attributesFile=/dev/null \
-        -c core.quotePath=true -c diff.suppressBlankEmpty=false \
-        --no-pager diff --no-color --no-ext-diff --no-textconv \
-        --src-prefix=a/ --dst-prefix=b/ -U3 --inter-hunk-context=0 \
-        --diff-algorithm=default --indent-heuristic --find-renames -l1000 \
-        --submodule=short --ignore-submodules=none -O/dev/null \
-        "${base_oid}...${head_oid}"
+    error "${refused}, and git could not build it locally. Run the review from a full clone of ${repo_spec}, or map ${repo_spec} to one in repos.conf, and rerun it if the PR was just pushed to."
+    return 1
 }
 
 # Fetch PR conversation comments (main discussion thread)

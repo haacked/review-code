@@ -702,11 +702,11 @@ stub_diff_too_many_files() {
 }
 
 # The base...head diff that GitHub serves for the PR from make_pr_remote_and_clone.
+# Git reads no global or system config here, and work has no config or
+# attributes of its own that change a diff.
 expected_pr_diff() {
-    env -u GIT_DIFF_OPTS git -C "$BATS_TEST_TMPDIR/work" -c diff.noprefix=false -c diff.context=3 \
-        -c diff.algorithm=default -c diff.renames=true -c diff.renameLimit=1000 \
-        -c diff.suppressBlankEmpty=false -c core.quotePath=true \
-        diff --no-color "$PR_BRANCH_POINT_OID" "$PR_HEAD_OID"
+    env -u GIT_DIFF_OPTS GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        git -C "$BATS_TEST_TMPDIR/work" diff --no-color "$PR_BRANCH_POINT_OID" "$PR_HEAD_OID"
 }
 
 run_pr_context() {
@@ -714,12 +714,17 @@ run_pr_context() {
 }
 
 # Run the fallback from the directory $1 and assert that it prints the diff
-# GitHub serves for the PR.
+# GitHub serves for the PR, and that it leaves the refs of the repo at $1
+# unchanged and writes no FETCH_HEAD there.
 assert_fallback_diff_matches_github() {
     cd "$1"
+    local refs_before
+    refs_before=$(git for-each-ref)
     run_pr_context
 
     [ "$status" -eq 0 ]
+    [ "$(git for-each-ref)" = "$refs_before" ]
+    [ ! -e "$(git rev-parse --git-path FETCH_HEAD)" ]
     echo "$output" | jq -e --arg diff "$(expected_pr_diff)"$'\n' '.diff == $diff'
 }
 
@@ -737,8 +742,8 @@ advance_remote_main() {
 @test "pr-context.sh: main builds the diff with git when GitHub refuses a PR over 300 files" {
     make_pr_remote_and_clone
     stub_diff_too_many_files
-    # origin/main lags the remote, so a fetch that updates remote-tracking
-    # branches would move it.
+    # origin/main lags the remote. The clone still holds the base commit, so
+    # the fallback fetches only the PR head.
     git -C "$BATS_TEST_TMPDIR/clone" update-ref refs/remotes/origin/main "$PR_BRANCH_POINT_OID"
     local refs_before
     refs_before=$(git -C "$BATS_TEST_TMPDIR/clone" for-each-ref)
@@ -872,6 +877,45 @@ advance_remote_main() {
     [[ "$output" == "" ]]
 }
 
+@test "pr-context.sh: the git fallback builds the diff in a full clone when git traces to stderr" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    export GIT_TRACE=1
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
+}
+
+# Each row gives the PR head the PR base as its parent in work, which moves
+# the merge base from the branch point to the base.
+
+@test "pr-context.sh: the git fallback ignores GIT_GRAFT_FILE" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    printf '%s %s\n' "$PR_HEAD_OID" "$PR_BASE_OID" > "$BATS_TEST_TMPDIR/grafts"
+    export GIT_GRAFT_FILE="$BATS_TEST_TMPDIR/grafts"
+    [ "$(git -C "$BATS_TEST_TMPDIR/work" merge-base "$PR_BASE_OID" "$PR_HEAD_OID")" = "$PR_BASE_OID" ]
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/work"
+}
+
+@test "pr-context.sh: the git fallback ignores the clone's info/grafts" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    printf '%s %s\n' "$PR_HEAD_OID" "$PR_BASE_OID" > "$BATS_TEST_TMPDIR/work/.git/info/grafts"
+    [ "$(git -C "$BATS_TEST_TMPDIR/work" merge-base "$PR_BASE_OID" "$PR_HEAD_OID")" = "$PR_BASE_OID" ]
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/work"
+}
+
+@test "pr-context.sh: the git fallback ignores replace refs" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    git -C "$BATS_TEST_TMPDIR/work" replace --graft "$PR_HEAD_OID" "$PR_BASE_OID"
+    [ "$(git -C "$BATS_TEST_TMPDIR/work" merge-base "$PR_BASE_OID" "$PR_HEAD_OID")" = "$PR_BASE_OID" ]
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/work"
+}
+
 # -----------------------------------------------------------------------------
 # Which clone the fallback uses
 # -----------------------------------------------------------------------------
@@ -908,6 +952,24 @@ advance_remote_main() {
     printf 'owner/repo %s\n' "$BATS_TEST_TMPDIR/clone" > "$REVIEW_CODE_CONFIG_DIR/repos.conf"
 
     assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/work"
+}
+
+@test "pr-context.sh: the git fallback uses the current repo when the repos.conf clone cannot read the changed files" {
+    # The clone is partial: it holds both commits and none of their files, and
+    # it cannot fetch the files, so only the diff command fails in it.
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    local remote="$BATS_TEST_TMPDIR/remote.git" clone="$BATS_TEST_TMPDIR/partial"
+    git -C "$remote" config uploadpack.allowFilter true
+    git clone --quiet --filter=blob:none --no-checkout "file://$remote" "$clone"
+    git -C "$clone" fetch --quiet --no-write-fetch-head origin refs/pull/9/head
+    git -C "$clone" remote set-url origin "file://$BATS_TEST_TMPDIR/gone.git"
+    git -C "$clone" merge-base "$PR_BASE_OID" "$PR_HEAD_OID"
+    mkdir -p "$REVIEW_CODE_CONFIG_DIR"
+    printf 'owner/repo %s\n' "$clone" > "$REVIEW_CODE_CONFIG_DIR/repos.conf"
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/work"
+    [[ "$stderr" == *"git could not build the diff in $clone"* ]]
 }
 
 @test "pr-context.sh: the git fallback fails when the repos.conf clone cannot fetch the PR outside a clone" {
@@ -955,7 +1017,7 @@ advance_remote_main() {
 
 @test "pr-context.sh: the git fallback fetches only the base when origin has no head for the PR" {
     make_pr_remote_and_clone
-    git -C "$BATS_TEST_TMPDIR/clone" fetch --quiet origin refs/pull/9/head
+    git -C "$BATS_TEST_TMPDIR/clone" fetch --quiet --no-write-fetch-head origin refs/pull/9/head
     advance_remote_main
     git --git-dir="$BATS_TEST_TMPDIR/remote.git" update-ref -d refs/pull/9/head
     stub_diff_too_many_files
@@ -1043,4 +1105,99 @@ fallback_diff_ignores_config() {
     export GIT_DIFF_OPTS=--unified=0
 
     assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
+}
+
+@test "pr-context.sh: the git fallback diff ignores core.abbrev" {
+    fallback_diff_ignores_config core.abbrev 12
+}
+
+@test "pr-context.sh: the git fallback diff ignores the user's global config" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    printf '* -diff\n' > "$BATS_TEST_TMPDIR/attributes"
+    printf 'f.txt\n' > "$BATS_TEST_TMPDIR/order"
+    export GIT_CONFIG_GLOBAL="$BATS_TEST_TMPDIR/gitconfig"
+    git config --global core.bigFileThreshold 1
+    git config --global core.abbrev 12
+    git config --global core.attributesFile "$BATS_TEST_TMPDIR/attributes"
+    git config --global diff.orderFile "$BATS_TEST_TMPDIR/order"
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
+}
+
+# -----------------------------------------------------------------------------
+# Attribute rules, which GitHub's diff ignores. "* -diff" replaces every
+# file's hunks with a "Binary files differ" line.
+# -----------------------------------------------------------------------------
+
+@test "pr-context.sh: the git fallback diff ignores a checked-out .gitattributes" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    printf '* -diff\n' > "$BATS_TEST_TMPDIR/clone/.gitattributes"
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
+}
+
+@test "pr-context.sh: the git fallback diff ignores attr.tree" {
+    make_pr_remote_and_clone
+    local clone="$BATS_TEST_TMPDIR/clone" blob tree
+    blob=$(printf '* -diff\n' | git -C "$clone" hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\t.gitattributes\n' "$blob" | git -C "$clone" mktree)
+    stub_diff_too_many_files
+    git -C "$clone" config attr.tree "$tree"
+
+    assert_fallback_diff_matches_github "$clone"
+}
+
+# Args: a line for the clone's info/attributes file that sets a diff attribute
+# on a file the PR changes.
+fallback_refuses_info_attributes() {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    printf '# hide scripts\n\n%s\n' "$1" > "$BATS_TEST_TMPDIR/clone/.git/info/attributes"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run_pr_context
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"$BATS_TEST_TMPDIR/clone sets a diff attribute on a file the PR changes"* ]]
+    [[ "$output" == "" ]]
+}
+
+@test "pr-context.sh: the git fallback refuses a clone whose info/attributes unsets diff" {
+    fallback_refuses_info_attributes '*.txt -diff'
+}
+
+@test "pr-context.sh: the git fallback refuses a clone whose info/attributes sets binary" {
+    fallback_refuses_info_attributes 'f.txt binary'
+}
+
+@test "pr-context.sh: the git fallback refuses a clone whose info/attributes names a diff driver" {
+    fallback_refuses_info_attributes 'f.txt diff=csharp'
+}
+
+@test "pr-context.sh: the git fallback refuses a clone whose info/attributes sets diff on a renamed file's old path" {
+    fallback_refuses_info_attributes 'g.txt -diff'
+}
+
+# Args: the contents of the clone's info/attributes file, which change no
+# diff attribute of a file the PR changes.
+fallback_builds_with_info_attributes() {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    printf '%s\n' "$1" > "$BATS_TEST_TMPDIR/clone/.git/info/attributes"
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
+}
+
+@test "pr-context.sh: the git fallback builds the diff when info/attributes sets only non-diff attributes" {
+    fallback_builds_with_info_attributes $'*.txt eol=lf\n*.pbxproj merge=union\n* filter=annex'
+}
+
+@test "pr-context.sh: the git fallback builds the diff when info/attributes sets diff only on unchanged files" {
+    fallback_builds_with_info_attributes 'b.txt -diff'
+}
+
+@test "pr-context.sh: the git fallback builds the diff in a clone whose info/attributes has only comments" {
+    fallback_builds_with_info_attributes $'# no rules\n\n  # indented comment'
 }
