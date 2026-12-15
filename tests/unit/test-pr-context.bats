@@ -649,14 +649,17 @@ make_pr_remote_and_clone() {
     git init --quiet --initial-branch=main "$work"
     git -C "$work" config user.email test@example.com
     git -C "$work" config user.name Test
+    git -C "$work" config commit.gpgsign false
     printf 'one\n' > "$work/a.txt"
     printf 'base\n' > "$work/b.txt"
+    printf 'moved\n' > "$work/d.txt"
     git -C "$work" add . && git -C "$work" commit --quiet -m base
     PR_BRANCH_POINT_OID=$(git -C "$work" rev-parse HEAD)
 
     git -C "$work" checkout --quiet -b widget
     printf 'two\n' > "$work/a.txt"
     printf 'new\n' > "$work/c.txt"
+    git -C "$work" mv d.txt e.txt
     git -C "$work" add . && git -C "$work" commit --quiet -m widget
     PR_HEAD_OID=$(git -C "$work" rev-parse HEAD)
 
@@ -677,6 +680,15 @@ stub_diff_too_many_files() {
     export GH_STUB_FAIL_SITES="diff"
     export GH_STUB_FAIL_TEXT="$PR_CONTEXT_TOO_MANY_FILES"
     export GH_STUB_HEAD_OID="${PR_HEAD_OID:-}" GH_STUB_BASE_OID="${PR_BASE_OID:-}"
+    # Keeps the fallback from reading the host's repos.conf.
+    export REVIEW_CODE_CONFIG_DIR="$BATS_TEST_TMPDIR/config"
+}
+
+# The base...head diff that GitHub serves for the PR from make_pr_remote_and_clone.
+expected_pr_diff() {
+    git -C "$BATS_TEST_TMPDIR/work" -c diff.noprefix=false -c diff.context=3 \
+        -c diff.algorithm=default -c diff.renames=true \
+        diff --no-color "$PR_BRANCH_POINT_OID" "$PR_HEAD_OID"
 }
 
 @test "pr-context.sh: main builds the diff with git when GitHub refuses a PR over 300 files" {
@@ -684,6 +696,8 @@ stub_diff_too_many_files() {
     stub_diff_too_many_files
     git -C "$BATS_TEST_TMPDIR/clone" config diff.noprefix true
     git -C "$BATS_TEST_TMPDIR/clone" config diff.context 0
+    git -C "$BATS_TEST_TMPDIR/clone" config diff.algorithm histogram
+    git -C "$BATS_TEST_TMPDIR/clone" config diff.renames false
     # origin/main lags the remote, so a fetch that updates remote-tracking
     # branches would move it.
     git -C "$BATS_TEST_TMPDIR/clone" update-ref refs/remotes/origin/main "$PR_BRANCH_POINT_OID"
@@ -698,12 +712,39 @@ stub_diff_too_many_files() {
     [ ! -e "$(git -C "$BATS_TEST_TMPDIR/clone" rev-parse --git-path FETCH_HEAD)" ]
     [[ "$stderr" == *"changes more than 300 files"* ]]
     local expected
-    expected=$(git -C "$BATS_TEST_TMPDIR/work" -c diff.noprefix=false -c diff.context=3 diff --no-color "$PR_BRANCH_POINT_OID" "$PR_HEAD_OID")
+    expected=$(expected_pr_diff)
     [[ "$expected" == *"@@ -1 +1 @@"* ]]
     [[ "$expected" == *"diff --git a/a.txt b/a.txt"* ]]
     [[ "$expected" == *"diff --git a/c.txt b/c.txt"* ]]
+    [[ "$expected" == *"rename from d.txt"* ]]
     [[ "$expected" != *"b.txt"* ]]
     echo "$output" | jq -e --arg diff "$expected"$'\n' '.diff == $diff and .head_sha != ""'
+}
+
+@test "pr-context.sh: the git fallback skips the fetch when the clone has both commits" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+
+    # work has both commits and no origin remote, so a fetch would fail.
+    cd "$BATS_TEST_TMPDIR/work"
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
+
+    [ "$status" -eq 0 ]
+    echo "$output" | jq -e --arg diff "$(expected_pr_diff)"$'\n' '.diff == $diff'
+}
+
+@test "pr-context.sh: the git fallback uses the clone that repos.conf maps outside a clone" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    mkdir -p "$REVIEW_CODE_CONFIG_DIR" "$BATS_TEST_TMPDIR/not-a-repo"
+    printf 'owner/repo %s\n' "$BATS_TEST_TMPDIR/clone" > "$REVIEW_CODE_CONFIG_DIR/repos.conf"
+    cd "$BATS_TEST_TMPDIR/not-a-repo"
+    export GIT_CEILING_DIRECTORIES="$BATS_TEST_TMPDIR"
+
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 'https://github.com/owner/repo/pull/9'
+
+    [ "$status" -eq 0 ]
+    echo "$output" | jq -e --arg diff "$(expected_pr_diff)"$'\n' '.diff == $diff'
 }
 
 @test "pr-context.sh: the git fallback fails outside a clone" {

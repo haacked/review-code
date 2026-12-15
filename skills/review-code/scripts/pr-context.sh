@@ -139,9 +139,10 @@ has_commits() {
     done
 }
 
-# Build the PR diff with git in the current clone, for when GitHub refuses to
-# serve it. The fetch writes only objects, because the clone can be a checkout
-# that another process is working in. --refmap= stops git from updating the
+# Build the PR diff with git, for when GitHub refuses to serve it. The clone is
+# the one repos.conf maps to owner/repo, or else the current repo. The fetch
+# writes only objects, because the clone can be a checkout that another
+# process is working in. --refmap= stops git from updating the
 # remote-tracking branch that origin's configured refspec maps the base to.
 # The commit check afterward is what proves the clone holds this PR: in a
 # clone of another repo, pull/<n>/head is some other PR, and its commits do
@@ -159,9 +160,12 @@ build_pr_diff_with_git() {
         return 1
     fi
 
+    # shellcheck source=helpers/repos-config.sh
+    source "${SCRIPT_DIR}/helpers/repos-config.sh"
     local clone
-    if ! clone=$(git rev-parse --show-toplevel 2> /dev/null); then
-        error "${refused}. Run the review from a clone of ${repo_spec} so the diff can be built with git."
+    clone=$(resolve_local_clone "${repo_spec%%/*}" "${repo_spec#*/}")
+    if [[ -z "${clone}" ]] && ! clone=$(git rev-parse --show-toplevel 2> /dev/null); then
+        error "${refused}. Run the review from a clone of ${repo_spec}, or map ${repo_spec} to a clone in repos.conf, so the diff can be built with git."
         return 1
     fi
 
@@ -191,11 +195,13 @@ build_pr_diff_with_git() {
     warning "${refused}. Building it with git in ${clone}."
 
     # The explicit format flags keep user git config (diff.noprefix,
-    # diff.context, diff.submodule, color.ui and similar) out of the diff.
-    # Reviewers anchor comments on its lines, so its hunks must match the
-    # three lines of context that GitHub's diff has.
+    # diff.context, diff.algorithm, diff.renames, color.ui and similar) out of
+    # the diff. Reviewers anchor comments on its lines, so its hunks must match
+    # the hunks in GitHub's diff, which uses git's default algorithm and three
+    # lines of context.
     git -C "${clone}" --no-pager diff --no-color --no-ext-diff --no-textconv \
         --src-prefix=a/ --dst-prefix=b/ -U3 --inter-hunk-context=0 \
+        --diff-algorithm=default --indent-heuristic --find-renames \
         --submodule=short --ignore-submodules=none "${base_oid}...${head_oid}"
 }
 
