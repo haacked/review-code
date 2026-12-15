@@ -127,8 +127,8 @@ fetch_pr_diff() {
 }
 
 # GitHub refuses `gh pr diff` with HTTP 406 for a PR that changes more than
-# 300 files. Its message contains this text.
-TOO_MANY_FILES_ERROR="exceeded the maximum number of files"
+# 300 files. Its message matches this extended regex.
+TOO_MANY_FILES_ERROR="HTTP 406: .*exceeded the maximum number of files"
 
 # Succeeds when the repo at $1 has every commit named in the later arguments.
 has_commits() {
@@ -139,14 +139,58 @@ has_commits() {
     done
 }
 
-# Build the PR diff with git, for when GitHub refuses to serve it. The clone is
-# the one repos.conf maps to owner/repo, or else the current repo. The fetch
-# writes only objects, because the clone can be a checkout that another
-# process is working in. --refmap= stops git from updating the
+# Succeeds when git can build the PR diff in the repo at $1: the repo has full
+# history, holds both commits after fetching each one it lacks from origin, and
+# finds a merge base for them. Otherwise warns with the reason.
+#
+# The fetch writes only objects, because the repo can be a checkout that
+# another process is working in. --refmap= stops git from updating the
 # remote-tracking branch that origin's configured refspec maps the base to.
-# The commit check afterward is what proves the clone holds this PR: in a
+# The commit check after the fetch is what proves the repo holds this PR: in a
 # clone of another repo, pull/<n>/head is some other PR, and its commits do
 # not match the OIDs from the PR metadata.
+# Args: $1 = repo path, $2 = PR number, $3 = head OID, $4 = base OID,
+#       $5 = base branch name
+can_build_pr_diff() {
+    local clone="$1" pr_number="$2" head_oid="$3" base_oid="$4" base_ref="$5"
+
+    # A shallow boundary can hide the real merge base while git still finds an
+    # older one, and the diff then holds changes that are not the PR's.
+    local shallow
+    if ! shallow=$(git -C "${clone}" rev-parse --is-shallow-repository 2>&1); then
+        warning "git cannot open ${clone}: ${shallow}"
+        return 1
+    fi
+    if [[ "${shallow}" != "false" ]]; then
+        warning "${clone} is a shallow clone, so git cannot find the PR's merge base in it"
+        return 1
+    fi
+
+    local -a missing_refs=()
+    has_commits "${clone}" "${head_oid}" || missing_refs+=("refs/pull/${pr_number}/head")
+    has_commits "${clone}" "${base_oid}" || missing_refs+=("refs/heads/${base_ref}")
+    if [[ ${#missing_refs[@]} -gt 0 ]]; then
+        local fetch_err
+        if ! fetch_err=$(git -C "${clone}" fetch --quiet --no-tags --no-write-fetch-head \
+            --no-recurse-submodules --refmap= origin "${missing_refs[@]}" 2>&1); then
+            warning "git could not fetch the PR from origin in ${clone}: ${fetch_err}"
+            return 1
+        fi
+        if ! has_commits "${clone}" "${head_oid}" "${base_oid}"; then
+            warning "The PR's commits ${base_oid} and ${head_oid} are not in ${clone} after fetching from origin"
+            return 1
+        fi
+    fi
+
+    if ! git -C "${clone}" merge-base "${base_oid}" "${head_oid}" > /dev/null 2>&1; then
+        warning "git found no merge base of ${base_oid} and ${head_oid} in ${clone}"
+        return 1
+    fi
+}
+
+# Build the PR diff with git, for when GitHub refuses to serve it. Tries the
+# clone that repos.conf maps to owner/repo, then the repo of the current
+# directory, and uses the first where can_build_pr_diff succeeds.
 # Args: $1 = PR number, $2 = owner/repo, $3 = head OID, $4 = base OID,
 #       $5 = base branch name
 # Output: the unified diff of base...head, the same merge-base diff GitHub serves
@@ -162,47 +206,45 @@ build_pr_diff_with_git() {
 
     # shellcheck source=helpers/repos-config.sh
     source "${SCRIPT_DIR}/helpers/repos-config.sh"
-    local clone
-    clone=$(resolve_local_clone "${repo_spec%%/*}" "${repo_spec#*/}")
-    if [[ -z "${clone}" ]] && ! clone=$(git rev-parse --show-toplevel 2> /dev/null); then
-        error "${refused}. Run the review from a clone of ${repo_spec}, or map ${repo_spec} to a clone in repos.conf, so the diff can be built with git."
-        return 1
+    local mapped current
+    mapped=$(resolve_local_clone "${repo_spec%%/*}" "${repo_spec#*/}")
+    # --show-toplevel fails in a bare repo, which has no worktree.
+    current=$(git rev-parse --show-toplevel 2> /dev/null || git rev-parse --absolute-git-dir 2> /dev/null || true)
+    if [[ "${current}" == "${mapped}" ]]; then
+        current=""
     fi
 
-    if ! has_commits "${clone}" "${head_oid}" "${base_oid}"; then
-        local fetch_err
-        if ! fetch_err=$(git -C "${clone}" fetch --quiet --no-tags --no-write-fetch-head \
-            --no-recurse-submodules --refmap= origin \
-            "refs/pull/${pr_number}/head" "refs/heads/${base_ref}" 2>&1); then
-            error "${refused}, and git could not fetch the PR from origin in ${clone}: ${fetch_err}. Run the review from a clone of ${repo_spec}."
-            return 1
+    local clone="" candidate
+    for candidate in "${mapped}" "${current}"; do
+        if [[ -n "${candidate}" ]] && can_build_pr_diff "${candidate}" "${pr_number}" "${head_oid}" "${base_oid}" "${base_ref}"; then
+            clone="${candidate}"
+            break
         fi
-        if ! has_commits "${clone}" "${head_oid}" "${base_oid}"; then
-            error "${refused}, and its commits ${base_oid} and ${head_oid} are not in ${clone} after fetching from origin. Run the review from a clone of ${repo_spec}, and rerun it if the PR was just pushed to."
-            return 1
-        fi
-    fi
-
-    if ! git -C "${clone}" merge-base "${base_oid}" "${head_oid}" > /dev/null 2>&1; then
-        local shallow_hint=""
-        if [[ "$(git -C "${clone}" rev-parse --is-shallow-repository 2> /dev/null)" == "true" ]]; then
-            shallow_hint=" ${clone} is a shallow clone, so it lacks the history to find one."
-        fi
-        error "${refused}, and git found no merge base of ${base_oid} and ${head_oid}.${shallow_hint} Run the review from a full clone of ${repo_spec}."
+    done
+    if [[ -z "${clone}" ]]; then
+        error "${refused}, and git could not build it locally. Run the review from a full clone of ${repo_spec}, or map ${repo_spec} to one in repos.conf, and rerun it if the PR was just pushed to."
         return 1
     fi
 
     warning "${refused}. Building it with git in ${clone}."
 
-    # The explicit format flags keep user git config (diff.noprefix,
-    # diff.context, diff.algorithm, diff.renames, color.ui and similar) out of
-    # the diff. Reviewers anchor comments on its lines, so its hunks must match
-    # the hunks in GitHub's diff, which uses git's default algorithm and three
-    # lines of context.
-    git -C "${clone}" --no-pager diff --no-color --no-ext-diff --no-textconv \
+    # The flags, config values, and environment below keep user git settings
+    # (diff.noprefix, diff.context, diff.algorithm, diff.renames,
+    # diff.renameLimit, color.ui, diff.orderFile, GIT_DIFF_OPTS, a personal
+    # attributes file and similar) out of the diff. Reviewers anchor comments
+    # on its lines, so its hunks must match the hunks in GitHub's diff. That
+    # diff uses git's default algorithm and three lines of context. -l1000 is
+    # git's default diff.renameLimit. 512m is git's default
+    # core.bigFileThreshold, above which git treats a file as binary. Nothing
+    # here overrides the clone's own .git/info/attributes.
+    GIT_DIFF_OPTS='' GIT_ATTR_NOSYSTEM=1 git -C "${clone}" \
+        -c core.bigFileThreshold=512m -c core.attributesFile=/dev/null \
+        -c core.quotePath=true -c diff.suppressBlankEmpty=false \
+        --no-pager diff --no-color --no-ext-diff --no-textconv \
         --src-prefix=a/ --dst-prefix=b/ -U3 --inter-hunk-context=0 \
-        --diff-algorithm=default --indent-heuristic --find-renames \
-        --submodule=short --ignore-submodules=none "${base_oid}...${head_oid}"
+        --diff-algorithm=default --indent-heuristic --find-renames -l1000 \
+        --submodule=short --ignore-submodules=none -O/dev/null \
+        "${base_oid}...${head_oid}"
 }
 
 # Fetch PR conversation comments (main discussion thread)
@@ -440,7 +482,7 @@ main() {
 
     local diff
     if ! diff=$(fetch_pr_diff "${pr_number}" "${repo_spec}" 2> "${gh_stderr}"); then
-        if ! grep -qF "${TOO_MANY_FILES_ERROR}" "${gh_stderr}"; then
+        if ! grep -qE "${TOO_MANY_FILES_ERROR}" "${gh_stderr}"; then
             error "Failed to fetch PR diff for #${pr_number}: $(< "${gh_stderr}")"
             exit 1
         fi
