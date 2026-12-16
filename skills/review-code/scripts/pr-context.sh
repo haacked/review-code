@@ -195,12 +195,24 @@ can_build_pr_diff() {
     # A partial clone lacks trees or blobs, and the isolated repo has no remote
     # to fetch them from. The diff-tree in the clone makes git fetch them from
     # the clone's promisor remotes: all trees of a commit in one fetch, and
-    # all changed blobs in one fetch. That fetch writes no ref, FETCH_HEAD, or
-    # config. Its patch is discarded, and the second listing decides.
+    # all changed blobs in one fetch. That fetch writes no ref or FETCH_HEAD.
+    # Its patch is discarded, and the second listing decides.
     # GIT_NO_REPLACE_OBJECTS keeps a replace ref from naming other trees.
+    # The fetch records its filter in the config of a promisor remote that
+    # has none. Each -c gives one promisor remote a filter for this command,
+    # so the fetch writes no config.
     local missing
     if ! missing=$(missing_pr_blobs "${clone}" "${merge_base}" "${head_oid}" 2> /dev/null) || [[ -n "${missing}" ]]; then
-        GIT_NO_REPLACE_OBJECTS=1 git -C "${clone}" diff-tree -r -p --no-renames \
+        local promisor
+        local -a lazy_fetch=(git -C "${clone}")
+        while IFS= read -r promisor; do
+            lazy_fetch+=(-c "remote.${promisor}.partialclonefilter=blob:none")
+        done < <(
+            git -C "${clone}" config --type=bool --get-regexp '^remote\..*\.promisor$' 2> /dev/null \
+                | sed -n 's/^remote\.\(.*\)\.promisor true$/\1/p' || true
+            git -C "${clone}" config extensions.partialclone 2> /dev/null
+        )
+        GIT_NO_REPLACE_OBJECTS=1 "${lazy_fetch[@]}" diff-tree -r -p --no-renames \
             "${merge_base}" "${head_oid}" > /dev/null 2>&1 || true
         if ! missing=$(missing_pr_blobs "${clone}" "${merge_base}" "${head_oid}" 2> /dev/null); then
             warning "git could not list the PR's changed files in ${clone}, and could not fetch the trees it lacks"

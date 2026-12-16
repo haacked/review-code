@@ -973,12 +973,13 @@ advance_remote_main() {
 }
 
 @test "pr-context.sh: the git fallback uses the current repo when the diff command fails in the repos.conf clone" {
-    # A fetch of few objects leaves them loose. The cut blob still gives its
-    # type and size, so the clone passes every check before the diff.
+    # fetch.unpackLimit makes the fetch leave its objects loose. The cut blob
+    # still gives its type and size, so the clone passes every check before
+    # the diff.
     make_pr_remote_and_clone
     stub_diff_too_many_files
     local clone="$BATS_TEST_TMPDIR/clone" blob file
-    git -C "$clone" fetch --quiet --no-write-fetch-head origin refs/pull/9/head
+    git -C "$clone" -c fetch.unpackLimit=100 fetch --quiet --no-write-fetch-head origin refs/pull/9/head
     blob=$(git -C "$clone" rev-parse "$PR_HEAD_OID:c.txt")
     file="$clone/.git/objects/${blob:0:2}/${blob:2}"
     chmod u+w "$file"
@@ -1212,6 +1213,14 @@ fallback_diff_ignores_info_attributes() {
 # holds both PR commits, run the fallback there, and assert that it prints the
 # diff and leaves the clone's config unchanged. When replace_head_in_clone is
 # set, a replace ref in the clone gives the PR head the tree of the PR base.
+# promisor_config changes how the clone's config names its promisor remote:
+#   no-filter    the remote has no partialclonefilter
+#   extension    extensions.partialclone names the remote, which has no
+#                promisor or partialclonefilter key
+#   promisor-yes the remote has no partialclonefilter, and its promisor key
+#                reads yes instead of true
+#   two-remotes  the remote cannot be reached and has no partialclonefilter,
+#                and neither has a second promisor remote that can be reached
 # Args: $1 = the clone's filter, $2 = the name of the clone's promisor remote
 fallback_fetches_what_a_partial_clone_lacks() {
     make_pr_remote_and_clone
@@ -1224,11 +1233,31 @@ fallback_fetches_what_a_partial_clone_lacks() {
     if [[ -n "${replace_head_in_clone:-}" ]]; then
         git -C "$clone" replace "$PR_HEAD_OID" "$PR_BASE_OID"
     fi
+    case "${promisor_config:-}" in
+        no-filter)
+            git -C "$clone" config --unset "remote.$2.partialclonefilter"
+            ;;
+        promisor-yes)
+            git -C "$clone" config --unset "remote.$2.partialclonefilter"
+            git -C "$clone" config "remote.$2.promisor" yes
+            ;;
+        extension)
+            git -C "$clone" config --unset "remote.$2.partialclonefilter"
+            git -C "$clone" config --unset "remote.$2.promisor"
+            git -C "$clone" config extensions.partialclone "$2"
+            ;;
+        two-remotes)
+            git -C "$clone" config --unset "remote.$2.partialclonefilter"
+            git -C "$clone" remote set-url "$2" "file://$BATS_TEST_TMPDIR/gone.git"
+            git -C "$clone" remote add second "file://$remote"
+            git -C "$clone" config remote.second.promisor true
+            ;;
+    esac
     local config_before
-    config_before=$(git -C "$clone" config --local --list)
+    config_before=$(cat "$clone/.git/config")
 
     assert_fallback_diff_matches_github "$clone"
-    [ "$(git -C "$clone" config --local --list)" = "$config_before" ]
+    [ "$(cat "$clone/.git/config")" = "$config_before" ]
 }
 
 @test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks from origin" {
@@ -1253,6 +1282,30 @@ fallback_fetches_what_a_partial_clone_lacks() {
 
 @test "pr-context.sh: the git fallback fetches the trees and files a tree:0 clone lacks when a replace ref names another tree" {
     replace_head_in_clone=1 fallback_fetches_what_a_partial_clone_lacks tree:0 origin
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when origin has no partialclonefilter" {
+    promisor_config=no-filter fallback_fetches_what_a_partial_clone_lacks blob:none origin
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when a promisor remote with another name has no partialclonefilter" {
+    promisor_config=no-filter fallback_fetches_what_a_partial_clone_lacks blob:none upstream
+}
+
+@test "pr-context.sh: the git fallback fetches the trees and files a tree:0 clone lacks when origin has no partialclonefilter" {
+    promisor_config=no-filter fallback_fetches_what_a_partial_clone_lacks tree:0 origin
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when extensions.partialclone names the promisor remote" {
+    promisor_config=extension fallback_fetches_what_a_partial_clone_lacks blob:none origin
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when origin's promisor key reads yes" {
+    promisor_config=promisor-yes fallback_fetches_what_a_partial_clone_lacks blob:none origin
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when two promisor remotes have no partialclonefilter" {
+    promisor_config=two-remotes fallback_fetches_what_a_partial_clone_lacks blob:none origin
 }
 
 @test "pr-context.sh: the git fallback fetches the PR and the changed files a partial clone lacks" {
