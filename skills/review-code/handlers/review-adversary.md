@@ -37,6 +37,7 @@ All updates below are to synthesis-time metadata (corroboration flag, confidence
 2. **Process missed issues.** For each entry in `missed_issues`:
    - Apply the same scope filter: drop any that reference files not in `IN_SCOPE_PATHS`.
    - For surviving missed issues, add them to the finding pool with `agent: $engine` (metadata) and the type from the meta-review output. The `description` reads as a normal review finding; do not tag it with "(flagged by Copilot)"/"(flagged by Codex)" or any similar attribution.
+   - When `<artifacts_dir>/review-md.md` exists, Read it, then drop missed issues that its rules exclude, apply its severity rules to the rest, and keep the review within its caps. The reviewers applied these rules to their own findings, and this pass is the only one that sees the adversary's.
    - These are subject to the same filtering thresholds as Claude findings. Since they come from a single source (the adversary engine), they are solo findings and need confidence >= 40% to be included (unless they are questions/nits). Assign a default confidence of 50% to adversary missed issues.
 
 3. **Corroboration rule.** Cross-model corroboration (Claude + adversary CONFIRMED) counts as corroboration even if only one Claude agent flagged the issue.

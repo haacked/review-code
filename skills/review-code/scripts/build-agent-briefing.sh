@@ -28,9 +28,13 @@ set -euo pipefail
 #   diff-frontend.patch      frontend hunks only, when that agent runs
 #   diff-infra-config.patch  infra-config hunks only, when that agent runs
 #   diff-spec.patch          spec-content hunks only, when that agent runs
+#   review-md.md             the repository's REVIEW.md rules, when it has any
+#   review-md-caps.md        the lines of those rules that may cap findings
+#   review-md-coverage.json  REVIEW.md rules that could not be read or were
+#                            skipped, in the reviewers' coverage-gap format
 #
-# Prints a JSON object: the artifacts directory plus the line count of every
-# file written. Exits non-zero when a required output is missing or empty, so a
+# Prints a JSON object: the artifacts directory plus the line counts of the
+# briefing, the diff, and each scoped diff. Exits non-zero when a required output is missing or empty, so a
 # caller never dispatches agents at an unreadable briefing.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -226,6 +230,14 @@ if [[ -n "${PREVIOUS_REVIEW}" ]]; then
     emit ""
 fi
 
+# The changed paths of the diff being reviewed, which is the delta on an
+# incremental re-review.
+if [[ -n "${DIFF_OVERRIDE}" ]]; then
+    SCOPE_METADATA=$("${SCRIPT_DIR}/pre-review-context.sh" < "${DIFF_PATH}" | jq '{file_metadata: .}')
+else
+    SCOPE_METADATA=$(jq '{file_metadata}' "${SESSION_FILE}")
+fi
+
 # ------------------------------------------------------ shared instructions
 SHARED="${SCRIPT_DIR}/../briefing/shared-instructions.md"
 if [[ ! -f "${SHARED}" ]]; then
@@ -233,6 +245,44 @@ if [[ ! -f "${SHARED}" ]]; then
     exit 1
 fi
 cat "${SHARED}" >> "${BRIEFING}"
+
+# ----------------------------------------------------- repository review rules
+# REVIEW.md rules follow the shared instructions because the briefing marks
+# everything before those as text from the PR's author and commenters. The
+# loader reads them from the default branch, which the PR cannot change. A
+# worktree shares its clone's refs. Either path therefore finds the default
+# branch.
+REVIEW_MD_FILE="${ARTIFACTS_DIR}/review-md.md"
+review_md_args=(--output "${REVIEW_MD_FILE}" --caps-output "${ARTIFACTS_DIR}/review-md-caps.md")
+REVIEW_MD_REPO=$(sget '.git.working_dir // .git.local_clone')
+if [[ -n "${REVIEW_MD_REPO}" ]]; then
+    review_md_args+=(--repo-dir "${REVIEW_MD_REPO}")
+fi
+REVIEW_MD_GITHUB=$(jq -r '.git // {} | select((.org // "unknown") != "unknown" and (.repo // "unknown") != "unknown") | "\(.org)/\(.repo)"' "${SESSION_FILE}")
+if [[ -n "${REVIEW_MD_GITHUB}" ]]; then
+    review_md_args+=(--github "${REVIEW_MD_GITHUB}")
+fi
+# A failed loader must not stop the review. Rules that were not read and files
+# that a limit skipped become coverage gaps. The review lists coverage gaps
+# under "Not verified".
+REVIEW_MD_STATUS=$(jq -c '.file_metadata.modified_files[]?.path' <<< "${SCOPE_METADATA}" \
+    | python3 "${SCRIPT_DIR}/helpers/review_md.py" "${review_md_args[@]}") || REVIEW_MD_STATUS=""
+if ! jq -e 'type == "object"' <<< "${REVIEW_MD_STATUS}" > /dev/null 2>&1; then
+    rm -f "${REVIEW_MD_FILE}" "${ARTIFACTS_DIR}/review-md-caps.md"
+    REVIEW_MD_STATUS='{"status":"unavailable","reason":"review_md.py failed"}'
+fi
+REVIEW_MD_COVERAGE="${ARTIFACTS_DIR}/review-md-coverage.json"
+jq '{files_read: (.files // []), gaps: (
+        if .status == "unavailable" then ["REVIEW.md rules could not be read: \(.reason)"]
+        else [.skipped[]? | "REVIEW.md rules skipped `\(.path)`: \(.reason)"] end)}
+    | select(.gaps | length > 0)' <<< "${REVIEW_MD_STATUS}" > "${REVIEW_MD_COVERAGE}"
+if [[ ! -s "${REVIEW_MD_COVERAGE}" ]]; then
+    rm -f "${REVIEW_MD_COVERAGE}"
+fi
+if [[ -s "${REVIEW_MD_FILE}" ]]; then
+    emit ""
+    cat "${REVIEW_MD_FILE}" >> "${BRIEFING}"
+fi
 
 # ------------------------------------------------------------ local test runs
 # The correctness reviewer runs a destructive path against seeded data, or a
@@ -256,11 +306,6 @@ emit "**Local test runs:** ${LOCAL_TEST_RUNS}"
 
 # ------------------------------------------------------- area-scoped diffs
 rm -f "${ARTIFACTS_DIR}/diff-frontend.patch" "${ARTIFACTS_DIR}/diff-infra-config.patch" "${ARTIFACTS_DIR}/diff-spec.patch"
-if [[ -n "${DIFF_OVERRIDE}" ]]; then
-    SCOPE_METADATA=$("${SCRIPT_DIR}/pre-review-context.sh" < "${DIFF_PATH}" | jq '{file_metadata: .}')
-else
-    SCOPE_METADATA=$(jq '{file_metadata}' "${SESSION_FILE}")
-fi
 # The frontend, infra-config, and spec agents review only their own file types,
 # so they get a diff holding just those hunks plus a list of the paths left out.
 write_paths_diff() {
