@@ -969,7 +969,27 @@ advance_remote_main() {
     printf 'owner/repo %s\n' "$clone" > "$REVIEW_CODE_CONFIG_DIR/repos.conf"
 
     assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/work"
-    [[ "$stderr" == *"git could not fetch the PR's files from origin in $clone"* ]]
+    [[ "$stderr" == *"git could not fetch the PR's files in $clone"* ]]
+}
+
+@test "pr-context.sh: the git fallback uses the current repo when the diff command fails in the repos.conf clone" {
+    # A fetch of few objects leaves them loose. The cut blob still gives its
+    # type and size, so the clone passes every check before the diff.
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    local clone="$BATS_TEST_TMPDIR/clone" blob file
+    git -C "$clone" fetch --quiet --no-write-fetch-head origin refs/pull/9/head
+    blob=$(git -C "$clone" rev-parse "$PR_HEAD_OID:c.txt")
+    file="$clone/.git/objects/${blob:0:2}/${blob:2}"
+    chmod u+w "$file"
+    head -c "$(($(wc -c < "$file") - 4))" "$file" > "$file.cut" && mv "$file.cut" "$file"
+    [ "$(git -C "$clone" cat-file -t "$blob")" = "blob" ]
+    ! git -C "$clone" cat-file -p "$blob"
+    mkdir -p "$REVIEW_CODE_CONFIG_DIR"
+    printf 'owner/repo %s\n' "$clone" > "$REVIEW_CODE_CONFIG_DIR/repos.conf"
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/work"
+    [[ "$stderr" == *"git could not build the diff in $clone"* ]]
 }
 
 @test "pr-context.sh: the git fallback fails when the repos.conf clone cannot fetch the PR outside a clone" {
@@ -1188,7 +1208,54 @@ fallback_diff_ignores_info_attributes() {
     assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
 }
 
-@test "pr-context.sh: the git fallback fetches the changed files a partial clone lacks" {
+# Clone the PR's remote to $BATS_TEST_TMPDIR/partial as a partial clone that
+# holds both PR commits, run the fallback there, and assert that it prints the
+# diff and leaves the clone's config unchanged. When replace_head_in_clone is
+# set, a replace ref in the clone gives the PR head the tree of the PR base.
+# Args: $1 = the clone's filter, $2 = the name of the clone's promisor remote
+fallback_fetches_what_a_partial_clone_lacks() {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    local remote="$BATS_TEST_TMPDIR/remote.git" clone="$BATS_TEST_TMPDIR/partial"
+    git -C "$remote" config uploadpack.allowFilter true
+    git -C "$remote" config uploadpack.allowAnySHA1InWant true
+    git clone --quiet --filter="$1" --no-checkout --origin "$2" "file://$remote" "$clone"
+    git -C "$clone" fetch --quiet --no-write-fetch-head "$2" refs/pull/9/head
+    if [[ -n "${replace_head_in_clone:-}" ]]; then
+        git -C "$clone" replace "$PR_HEAD_OID" "$PR_BASE_OID"
+    fi
+    local config_before
+    config_before=$(git -C "$clone" config --local --list)
+
+    assert_fallback_diff_matches_github "$clone"
+    [ "$(git -C "$clone" config --local --list)" = "$config_before" ]
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks from origin" {
+    fallback_fetches_what_a_partial_clone_lacks blob:none origin
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks from a promisor remote with another name" {
+    fallback_fetches_what_a_partial_clone_lacks blob:none upstream
+}
+
+@test "pr-context.sh: the git fallback fetches the trees and files a tree:0 clone lacks from origin" {
+    fallback_fetches_what_a_partial_clone_lacks tree:0 origin
+}
+
+@test "pr-context.sh: the git fallback fetches the trees and files a tree:0 clone lacks from a promisor remote with another name" {
+    fallback_fetches_what_a_partial_clone_lacks tree:0 upstream
+}
+
+@test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when a replace ref names another tree" {
+    replace_head_in_clone=1 fallback_fetches_what_a_partial_clone_lacks blob:none origin
+}
+
+@test "pr-context.sh: the git fallback fetches the trees and files a tree:0 clone lacks when a replace ref names another tree" {
+    replace_head_in_clone=1 fallback_fetches_what_a_partial_clone_lacks tree:0 origin
+}
+
+@test "pr-context.sh: the git fallback fetches the PR and the changed files a partial clone lacks" {
     make_pr_remote_and_clone
     stub_diff_too_many_files
     local remote="$BATS_TEST_TMPDIR/remote.git" clone="$BATS_TEST_TMPDIR/partial"
@@ -1217,20 +1284,22 @@ fallback_diff_ignores_info_attributes() {
     [ "$(git -C "$clone" config --local --list)" = "$config_before" ]
 }
 
-@test "pr-context.sh: the git fallback refuses a treeless partial clone with a clear warning" {
+@test "pr-context.sh: the git fallback refuses a treeless partial clone that cannot fetch the trees" {
     make_pr_remote_and_clone
     stub_diff_too_many_files
     local remote="$BATS_TEST_TMPDIR/remote.git" clone="$BATS_TEST_TMPDIR/treeless"
     git -C "$remote" config uploadpack.allowFilter true
     git -C "$remote" config uploadpack.allowAnySHA1InWant true
     git clone --quiet --filter=tree:0 --no-checkout "file://$remote" "$clone"
-    git -C "$clone" fetch --quiet origin "$PR_HEAD_OID"
+    git -C "$clone" fetch --quiet --no-write-fetch-head origin refs/pull/9/head
+    git -C "$clone" remote set-url origin "file://$BATS_TEST_TMPDIR/gone.git"
 
     cd "$clone"
     run_pr_context
 
     [ "$status" -eq 1 ]
-    [[ "$stderr" == *"A treeless partial clone lacks the trees it needs"* ]]
+    [[ "$stderr" == *"git could not list the PR's changed files"* ]]
+    [[ "$output" == "" ]]
 }
 
 @test "pr-context.sh: the git fallback reads objects from GIT_ALTERNATE_OBJECT_DIRECTORIES" {
@@ -1244,13 +1313,30 @@ fallback_diff_ignores_info_attributes() {
     assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
 }
 
-@test "pr-context.sh: the git fallback builds the diff of a PR that bumps a submodule in a partial clone" {
+# Run the fallback in a blob:none clone on a PR that moves the gitlink at sub
+# from one submodule commit to another and changes a file. The submodule
+# commits exist in no repo here, as in a real superproject.
+# Args: $1 = the OID of sub in the PR's base, $2 = its OID in the PR's head.
+#       An empty argument means that the commit has no sub.
+fallback_builds_submodule_pr_in_partial_clone() {
     make_pr_remote_and_clone
     local remote="$BATS_TEST_TMPDIR/remote.git" work="$BATS_TEST_TMPDIR/work" clone="$BATS_TEST_TMPDIR/partial"
-    # The submodule commit exists in no repo here, as in a real superproject.
     git -C "$work" checkout --quiet widget
-    git -C "$work" update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,sub"
-    git -C "$work" commit --quiet -m "add submodule"
+    if [[ -n "$1" ]]; then
+        git -C "$work" update-index --add --cacheinfo "160000,$1,sub"
+        git -C "$work" commit --quiet -m "base with submodule"
+        PR_BASE_OID=$(git -C "$work" rev-parse HEAD)
+        PR_BRANCH_POINT_OID="$PR_BASE_OID"
+        git -C "$work" push --quiet --force "$remote" "widget:refs/heads/main"
+    fi
+    if [[ -n "$2" ]]; then
+        git -C "$work" update-index --add --cacheinfo "160000,$2,sub"
+    else
+        git -C "$work" update-index --force-remove sub
+    fi
+    printf 'three\n' > "$work/a.txt"
+    git -C "$work" add a.txt
+    git -C "$work" commit --quiet -m "change submodule"
     PR_HEAD_OID=$(git -C "$work" rev-parse HEAD)
     git -C "$work" push --quiet --force "$remote" "widget:refs/pull/9/head"
     stub_diff_too_many_files
@@ -1259,7 +1345,20 @@ fallback_diff_ignores_info_attributes() {
     git clone --quiet --filter=blob:none --no-checkout "file://$remote" "$clone"
 
     assert_fallback_diff_matches_github "$clone"
-    [[ "$output" == *"Subproject commit 1111111111111111111111111111111111111111"* ]]
+    [[ -z "$1" || "$output" == *"-Subproject commit $1"* ]]
+    [[ -z "$2" || "$output" == *"+Subproject commit $2"* ]]
+}
+
+@test "pr-context.sh: the git fallback builds the diff of a PR that adds a submodule in a partial clone" {
+    fallback_builds_submodule_pr_in_partial_clone "" 1111111111111111111111111111111111111111
+}
+
+@test "pr-context.sh: the git fallback builds the diff of a PR that bumps a submodule in a partial clone" {
+    fallback_builds_submodule_pr_in_partial_clone 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222
+}
+
+@test "pr-context.sh: the git fallback builds the diff of a PR that removes a submodule in a partial clone" {
+    fallback_builds_submodule_pr_in_partial_clone 1111111111111111111111111111111111111111 ""
 }
 
 # Args: the contents of the clone's info/attributes file, which change no

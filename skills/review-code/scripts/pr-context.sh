@@ -141,8 +141,9 @@ has_commits() {
 
 # Succeeds when the repo at $1 can give the PR's diff as GitHub computes it:
 # the repo has full history, holds both commits after fetching each one it
-# lacks from origin, and finds a merge base for them. Otherwise warns with the
-# reason.
+# lacks from origin, finds a merge base for them, and holds every tree and
+# blob the diff reads after fetching each one it lacks from its promisor
+# remotes. Otherwise warns with the reason.
 #
 # The fetch writes only objects, because the repo can be a checkout that
 # another process is working in. --refmap= stops git from updating the
@@ -191,24 +192,35 @@ can_build_pr_diff() {
         return 1
     fi
 
-    # A partial clone lacks blobs, and the isolated repo has no remote to
-    # fetch them from. The clone fetches the missing ones by OID through
-    # origin, with the user's credentials. The fetch passes no --filter,
-    # because a filter makes git record origin as a promisor remote in the
-    # clone's config. A gitlink names a submodule commit, which the diff prints
-    # without reading, so it is never fetched.
+    # A partial clone lacks trees or blobs, and the isolated repo has no remote
+    # to fetch them from. The diff-tree in the clone makes git fetch them from
+    # the clone's promisor remotes: all trees of a commit in one fetch, and
+    # all changed blobs in one fetch. That fetch writes no ref, FETCH_HEAD, or
+    # config. Its patch is discarded, and the second listing decides.
+    # GIT_NO_REPLACE_OBJECTS keeps a replace ref from naming other trees.
     local missing
-    if ! missing=$(git_isolated "${clone}" diff-tree -r --no-renames "${merge_base}" "${head_oid}" \
+    if ! missing=$(missing_pr_blobs "${clone}" "${merge_base}" "${head_oid}" 2> /dev/null) || [[ -n "${missing}" ]]; then
+        GIT_NO_REPLACE_OBJECTS=1 git -C "${clone}" diff-tree -r -p --no-renames \
+            "${merge_base}" "${head_oid}" > /dev/null 2>&1 || true
+        if ! missing=$(missing_pr_blobs "${clone}" "${merge_base}" "${head_oid}" 2> /dev/null); then
+            warning "git could not list the PR's changed files in ${clone}, and could not fetch the trees it lacks"
+            return 1
+        fi
+        if [[ -n "${missing}" ]]; then
+            warning "git could not fetch the PR's files in ${clone}"
+            return 1
+        fi
+    fi
+}
+
+# Print the OID of each blob that the diff of commits $2 and $3 reads and that
+# the repo at $1 lacks. Fails when the repo lacks a tree of either commit. A
+# gitlink names a submodule commit, which the diff prints without reading, so
+# it is never listed.
+missing_pr_blobs() {
+    git_isolated "$1" diff-tree -r --no-renames "$2" "$3" \
         | awk '$1 != ":160000" && $3 !~ /^0+$/ { print $3 } $2 != "160000" && $4 !~ /^0+$/ { print $4 }' \
-        | git_isolated "${clone}" cat-file --batch-check | awk '$2 == "missing" { print $1 }'); then
-        warning "git could not list the PR's changed files in ${clone}. A treeless partial clone lacks the trees it needs."
-        return 1
-    fi
-    if [[ -n "${missing}" ]] && ! git -C "${clone}" fetch --quiet --no-tags --no-write-fetch-head \
-        --no-recurse-submodules --refmap= --stdin origin <<< "${missing}" 2> /dev/null; then
-        warning "git could not fetch the PR's files from origin in ${clone}"
-        return 1
-    fi
+        | git_isolated "$1" cat-file --batch-check | awk '$2 == "missing" { print $1 }'
 }
 
 # Run git with the remaining arguments in an empty temporary repo that reads
