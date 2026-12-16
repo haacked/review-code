@@ -131,11 +131,14 @@ fetch_pr_diff() {
 TOO_MANY_FILES_ERROR="HTTP 406: .*exceeded the maximum number of files"
 
 # Succeeds when the repo at $1 has every commit named in the later arguments.
+# The check runs in the isolated repo, which has no remote. In a partial clone,
+# a missing commit then fails the check instead of starting a lazy fetch, and
+# that fetch would record its filter in the clone's config.
 has_commits() {
     local clone="$1" oid
     shift
     for oid in "$@"; do
-        git -C "${clone}" cat-file -e "${oid}^{commit}" 2> /dev/null || return 1
+        git_isolated "${clone}" cat-file -e "${oid}^{commit}" 2> /dev/null || return 1
     done
 }
 
@@ -170,12 +173,26 @@ can_build_pr_diff() {
         return 1
     fi
 
+    # A fetch from a promisor remote that has no filter in config either fails
+    # in a partial clone or, when git adds the filter itself, records it in
+    # the clone's config. Each -c gives one promisor remote a filter for a
+    # single command, so neither happens.
+    local promisor
+    local -a git_in_clone=(git -C "${clone}")
+    while IFS= read -r promisor; do
+        git_in_clone+=(-c "remote.${promisor}.partialclonefilter=blob:none")
+    done < <(
+        git -C "${clone}" config --type=bool --get-regexp '^remote\..*\.promisor$' 2> /dev/null \
+            | sed -n 's/^remote\.\(.*\)\.promisor true$/\1/p' || true
+        git -C "${clone}" config extensions.partialclone 2> /dev/null
+    )
+
     local -a missing_refs=()
     has_commits "${clone}" "${head_oid}" || missing_refs+=("refs/pull/${pr_number}/head")
     has_commits "${clone}" "${base_oid}" || missing_refs+=("refs/heads/${base_ref}")
     if [[ ${#missing_refs[@]} -gt 0 ]]; then
         local fetch_err
-        if ! fetch_err=$(git -C "${clone}" fetch --quiet --no-tags --no-write-fetch-head \
+        if ! fetch_err=$("${git_in_clone[@]}" fetch --quiet --no-tags --no-write-fetch-head \
             --no-recurse-submodules --refmap= origin "${missing_refs[@]}" 2>&1); then
             warning "git could not fetch the PR from origin in ${clone}: ${fetch_err}"
             return 1
@@ -198,21 +215,9 @@ can_build_pr_diff() {
     # all changed blobs in one fetch. That fetch writes no ref or FETCH_HEAD.
     # Its patch is discarded, and the second listing decides.
     # GIT_NO_REPLACE_OBJECTS keeps a replace ref from naming other trees.
-    # The fetch records its filter in the config of a promisor remote that
-    # has none. Each -c gives one promisor remote a filter for this command,
-    # so the fetch writes no config.
     local missing
     if ! missing=$(missing_pr_blobs "${clone}" "${merge_base}" "${head_oid}" 2> /dev/null) || [[ -n "${missing}" ]]; then
-        local promisor
-        local -a lazy_fetch=(git -C "${clone}")
-        while IFS= read -r promisor; do
-            lazy_fetch+=(-c "remote.${promisor}.partialclonefilter=blob:none")
-        done < <(
-            git -C "${clone}" config --type=bool --get-regexp '^remote\..*\.promisor$' 2> /dev/null \
-                | sed -n 's/^remote\.\(.*\)\.promisor true$/\1/p' || true
-            git -C "${clone}" config extensions.partialclone 2> /dev/null
-        )
-        GIT_NO_REPLACE_OBJECTS=1 "${lazy_fetch[@]}" diff-tree -r -p --no-renames \
+        GIT_NO_REPLACE_OBJECTS=1 "${git_in_clone[@]}" diff-tree -r -p --no-renames \
             "${merge_base}" "${head_oid}" > /dev/null 2>&1 || true
         if ! missing=$(missing_pr_blobs "${clone}" "${merge_base}" "${head_oid}" 2> /dev/null); then
             warning "git could not list the PR's changed files in ${clone}, and could not fetch the trees it lacks"

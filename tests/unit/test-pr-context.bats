@@ -1213,6 +1213,8 @@ fallback_diff_ignores_info_attributes() {
 # holds both PR commits, run the fallback there, and assert that it prints the
 # diff and leaves the clone's config unchanged. When replace_head_in_clone is
 # set, a replace ref in the clone gives the PR head the tree of the PR base.
+# When head_absent_in_clone is set, the clone does not hold the PR head, so the
+# fallback has to fetch it.
 # promisor_config changes how the clone's config names its promisor remote:
 #   no-filter    the remote has no partialclonefilter
 #   extension    extensions.partialclone names the remote, which has no
@@ -1229,7 +1231,9 @@ fallback_fetches_what_a_partial_clone_lacks() {
     git -C "$remote" config uploadpack.allowFilter true
     git -C "$remote" config uploadpack.allowAnySHA1InWant true
     git clone --quiet --filter="$1" --no-checkout --origin "$2" "file://$remote" "$clone"
-    git -C "$clone" fetch --quiet --no-write-fetch-head "$2" refs/pull/9/head
+    if [[ -z "${head_absent_in_clone:-}" ]]; then
+        git -C "$clone" fetch --quiet --no-write-fetch-head "$2" refs/pull/9/head
+    fi
     if [[ -n "${replace_head_in_clone:-}" ]]; then
         git -C "$clone" replace "$PR_HEAD_OID" "$PR_BASE_OID"
     fi
@@ -1298,6 +1302,18 @@ fallback_fetches_what_a_partial_clone_lacks() {
 
 @test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when extensions.partialclone names the promisor remote" {
     promisor_config=extension fallback_fetches_what_a_partial_clone_lacks blob:none origin
+}
+
+@test "pr-context.sh: the git fallback fetches the PR head a blob:none clone lacks when origin has no partialclonefilter" {
+    head_absent_in_clone=1 promisor_config=no-filter fallback_fetches_what_a_partial_clone_lacks blob:none origin
+}
+
+@test "pr-context.sh: the git fallback fetches the PR head a tree:0 clone lacks when origin has no partialclonefilter" {
+    head_absent_in_clone=1 promisor_config=no-filter fallback_fetches_what_a_partial_clone_lacks tree:0 origin
+}
+
+@test "pr-context.sh: the git fallback fetches the PR head a blob:none clone lacks when extensions.partialclone names the promisor remote" {
+    head_absent_in_clone=1 promisor_config=extension fallback_fetches_what_a_partial_clone_lacks blob:none origin
 }
 
 @test "pr-context.sh: the git fallback fetches the changed files a blob:none clone lacks when origin's promisor key reads yes" {
