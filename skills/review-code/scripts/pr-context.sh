@@ -141,8 +141,8 @@ has_commits() {
 
 # Succeeds when the repo at $1 can give the PR's diff as GitHub computes it:
 # the repo has full history, holds both commits after fetching each one it
-# lacks from origin, finds a merge base for them, and gives no changed path a
-# diff attribute. Otherwise warns with the reason.
+# lacks from origin, and finds a merge base for them. Otherwise warns with the
+# reason.
 #
 # The fetch writes only objects, because the repo can be a checkout that
 # another process is working in. --refmap= stops git from updating the
@@ -185,61 +185,72 @@ can_build_pr_diff() {
         fi
     fi
 
-    if ! git -C "${clone}" merge-base "${base_oid}" "${head_oid}" > /dev/null 2>&1; then
+    local merge_base
+    if ! merge_base=$(git_isolated "${clone}" merge-base "${base_oid}" "${head_oid}" 2> /dev/null); then
         warning "git found no merge base of ${base_oid} and ${head_oid} in ${clone}"
         return 1
     fi
 
-    # GitHub's diff applies no attributes. A rule such as "*.lock -diff" turns
-    # a file's hunks into a "Binary files differ" line, and "diff=csharp"
-    # changes its hunk headers. Git cannot be told to ignore the repo's
-    # info/attributes file, or a checked-out .gitattributes before git 2.41.
-    # check-attr reads the same attribute sources that git_pr_diff reads.
-    local diff_attrs
-    if ! diff_attrs=$(git_with_pr_diff_attrs "${clone}" diff --name-only -z --no-renames "${base_oid}...${head_oid}" \
-        | git_with_pr_diff_attrs "${clone}" check-attr -z --stdin diff | tr '\0' '\n' | awk 'NR % 3 == 0'); then
-        warning "git could not read the diff attributes of the PR's files in ${clone}"
+    # A partial clone lacks blobs, and the isolated repo has no remote to
+    # fetch them from. The clone fetches the missing ones by OID through
+    # origin, with the user's credentials. The fetch passes no --filter,
+    # because a filter makes git record origin as a promisor remote in the
+    # clone's config. A gitlink names a submodule commit, which the diff prints
+    # without reading, so it is never fetched.
+    local missing
+    if ! missing=$(git_isolated "${clone}" diff-tree -r --no-renames "${merge_base}" "${head_oid}" \
+        | awk '$1 != ":160000" && $3 !~ /^0+$/ { print $3 } $2 != "160000" && $4 !~ /^0+$/ { print $4 }' \
+        | git_isolated "${clone}" cat-file --batch-check | awk '$2 == "missing" { print $1 }'); then
+        warning "git could not list the PR's changed files in ${clone}. A treeless partial clone lacks the trees it needs."
         return 1
     fi
-    if grep -qvx unspecified <<< "${diff_attrs}"; then
-        warning "${clone} sets a diff attribute on a file the PR changes, which changes the diff from GitHub's"
+    if [[ -n "${missing}" ]] && ! git -C "${clone}" fetch --quiet --no-tags --no-write-fetch-head \
+        --no-recurse-submodules --refmap= --stdin origin <<< "${missing}" 2> /dev/null; then
+        warning "git could not fetch the PR's files from origin in ${clone}"
         return 1
     fi
 }
 
-# Run git in the repo at $1 with the remaining arguments. Git reads attributes
-# only from the repo's info/attributes file. GIT_ATTR_SOURCE names git's empty
-# tree, so git reads no checked-out .gitattributes and no attr.tree. Git before
-# 2.41 ignores GIT_ATTR_SOURCE and still reads the checked-out .gitattributes.
-git_with_pr_diff_attrs() {
-    local clone="$1"
+# Run git with the remaining arguments in an empty temporary repo that reads
+# the objects of the repo at $1 through its alternates file. That repo has no
+# config, attributes, grafts, replace refs, or shallow file, and env -i drops
+# the user's config files and GIT_* variables. Git's defaults then apply, as
+# they do in GitHub's diff, and the commits' recorded parents give the merge
+# base. Git takes the current directory as the work tree of GIT_DIR and reads
+# its .gitattributes, so git runs in the empty repo. The alternates file also
+# lists the directories in GIT_ALTERNATE_OBJECT_DIRECTORIES, which env -i
+# drops. The function body runs in a subshell, so its traps do not replace
+# main's EXIT trap. The signal traps exit, so the EXIT trap removes the repo.
+git_isolated() (
+    clone="$1"
     shift
-    GIT_ATTR_NOSYSTEM=1 GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
-        git -C "${clone}" -c core.attributesFile=/dev/null "$@"
-}
+    objects=$(cd "${clone}" && cd "$(git rev-parse --git-path objects)" && pwd -P) || exit 1
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "${tmp}"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -p "${tmp}/objects/info" "${tmp}/refs"
+    printf 'ref: refs/heads/none\n' > "${tmp}/HEAD"
+    {
+        printf '%s\n' "${objects}"
+        if [[ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]]; then
+            tr ':' '\n' <<< "${GIT_ALTERNATE_OBJECT_DIRECTORIES}"
+        fi
+    } > "${tmp}/objects/info/alternates"
+    env -i PATH="${PATH}" HOME="${tmp}" GIT_DIR="${tmp}" GIT_CONFIG_NOSYSTEM=1 \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 git -C "${tmp}" "$@"
+)
 
 # Print the diff of base...head in the repo at $1, the same merge-base diff
-# GitHub serves. Warns and fails when git cannot build it.
-#
-# The flags, config values, and environment keep user git settings
-# (diff.noprefix, diff.context, diff.algorithm, diff.renames, diff.renameLimit,
-# color.ui, diff.orderFile, core.abbrev, GIT_DIFF_OPTS, attribute files and
-# similar) out of the diff. Reviewers anchor comments on its lines, so its
-# hunks must match the hunks in GitHub's diff. That diff uses git's default
-# algorithm and three lines of context, and applies no attributes. -l1000 is
-# git's default diff.renameLimit. 512m is git's default core.bigFileThreshold,
-# above which git treats a file as binary.
+# GitHub serves. Warns and fails when git cannot build it. The prefix, context,
+# and submodule flags repeat git's defaults, which GitHub's diff uses.
 # Args: $1 = repo path, $2 = base OID, $3 = head OID
 git_pr_diff() {
     local clone="$1" base_oid="$2" head_oid="$3"
 
-    if ! GIT_DIFF_OPTS='' git_with_pr_diff_attrs "${clone}" \
-        -c core.bigFileThreshold=512m -c core.quotePath=true -c core.abbrev=auto -c diff.suppressBlankEmpty=false \
-        --no-pager diff --no-color --no-ext-diff --no-textconv \
-        --src-prefix=a/ --dst-prefix=b/ -U3 --inter-hunk-context=0 \
-        --diff-algorithm=default --indent-heuristic --find-renames -l1000 \
-        --submodule=short --ignore-submodules=none -O/dev/null \
-        "${base_oid}...${head_oid}"; then
+    if ! git_isolated "${clone}" diff --no-color --src-prefix=a/ --dst-prefix=b/ -U3 \
+        --submodule=short "${base_oid}...${head_oid}"; then
         warning "git could not build the diff in ${clone}"
         return 1
     fi
@@ -271,11 +282,6 @@ build_pr_diff_with_git() {
     if [[ "${current}" == "${mapped}" ]]; then
         current=""
     fi
-
-    # A graft or a replace ref gives a commit parents that it does not record,
-    # which moves the merge base. The empty GIT_GRAFT_FILE also keeps git from
-    # reading the info/grafts file of the repo.
-    local -x GIT_GRAFT_FILE='' GIT_NO_REPLACE_OBJECTS=1
 
     local candidate diff
     for candidate in "${mapped}" "${current}"; do
