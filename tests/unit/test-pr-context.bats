@@ -516,11 +516,13 @@ setup() {
 # Put a gh executable on PATH that answers every call main makes for PR 9.
 # GH_STUB_HEAD_OID overrides the head commit in the metadata.
 # GH_STUB_BASE_OID overrides the base commit that the REST pull request call
-# prints. The metadata call rejects a --json field it does not list, as gh
+# prints. GH_STUB_PR_URL overrides the PR's URL in the metadata. The REST call
+# answers only when it names the host, owner, and repo of that URL, and
+# otherwise fails as GitHub does for a repo it does not have. The metadata call rejects a --json field it does not list, as gh
 # before 2.63.0 rejects baseRefOid. When GH_STUB_HINT is set, every call that
 # succeeds also prints gh 2.105.0's polling hint on stderr.
 # GH_STUB_FAIL_SITES lists the calls that print GH_STUB_FAIL_TEXT on stderr and
-# exit 1 instead.
+# exit 1 instead. The base call prints GH_STUB_BASE_FAIL_TEXT when it is set.
 # Sites: metadata, diff, base, reviews, conversation, inline, threads, other.
 install_pr_context_gh_stub() {
     GH_STUB_HINT_FILE="$PROJECT_ROOT/tests/fixtures/gh-hint.txt"
@@ -542,6 +544,10 @@ case "$args" in
 esac
 
 if [[ " ${GH_STUB_FAIL_SITES:-} " == *" ${site} "* ]]; then
+    if [[ "$site" == base && -n "${GH_STUB_BASE_FAIL_TEXT:-}" ]]; then
+        echo "${GH_STUB_BASE_FAIL_TEXT}" >&2
+        exit 1
+    fi
     echo "${GH_STUB_FAIL_TEXT:-gh failed}" >&2
     exit 1
 fi
@@ -553,7 +559,8 @@ case "$site" in
         jq -nc \
             --arg fields "${args##*--json }" \
             --arg head "${GH_STUB_HEAD_OID:-0123456789abcdef0123456789abcdef01234567}" \
-            '{"number":9,"title":"Add widget","body":"Adds a widget.","url":"https://github.com/owner/repo/pull/9","author":{"login":"alice"},"headRefName":"widget","headRefOid":$head,"baseRefName":"main","state":"OPEN","isCrossRepository":false}
+            --arg url "${GH_STUB_PR_URL:-https://github.com/owner/repo/pull/9}" \
+            '{"number":9,"title":"Add widget","body":"Adds a widget.","url":$url,"author":{"login":"alice"},"headRefName":"widget","headRefOid":$head,"baseRefName":"main","state":"OPEN","isCrossRepository":false}
             | ($fields | split(",")) as $names
             | ($names - keys) as $unknown
             | if $unknown == []
@@ -565,6 +572,14 @@ case "$site" in
         printf '%s\n' 'diff --git a/f.py b/f.py' '--- a/f.py' '+++ b/f.py' '@@ -1 +1 @@' '-old' '+new'
         ;;
     base)
+        pr_url="${GH_STUB_PR_URL:-https://github.com/owner/repo/pull/9}"
+        pr_path="${pr_url#https://}"
+        host="${pr_path%%/*}"
+        pr_path="${pr_path#*/}"
+        if [[ "$args" != "api --hostname ${host} repos/${pr_path%/pull/*}/pulls/9 --jq .base.sha" ]]; then
+            echo "gh: Not Found (HTTP 404)" >&2
+            exit 1
+        fi
         printf '%s\n' "${GH_STUB_BASE_OID:-89abcdef0123456789abcdef0123456789abcdef}"
         ;;
     reviews)
@@ -825,6 +840,42 @@ advance_remote_main() {
     [ "$status" -eq 1 ]
     [[ "$stderr" == *"changes more than 300 files"* ]]
     [[ "$stderr" == *"Run the review from a full clone of owner/repo"* ]]
+}
+
+@test "pr-context.sh: the git fallback reports gh's error when the base commit lookup fails" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    export GH_STUB_FAIL_SITES="diff base" GH_STUB_BASE_FAIL_TEXT="gh: API rate limit exceeded (HTTP 403)"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run_pr_context
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"Failed to fetch the base commit of PR #9: gh: API rate limit exceeded (HTTP 403)"* ]]
+}
+
+@test "pr-context.sh: the git fallback fails when the PR URL names no host, owner, and repo" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    export GH_STUB_PR_URL="https://github.com/owner/repo/pulls/9"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run_pr_context
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"Failed to fetch the base commit of PR #9: the PR URL https://github.com/owner/repo/pulls/9 names no host"* ]]
+}
+
+@test "pr-context.sh: the git fallback looks up the base commit on the PR's own GitHub host" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    export GH_STUB_PR_URL="https://ghe.example.com/owner/repo/pull/9"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run --separate-stderr "$PROJECT_ROOT/skills/review-code/scripts/pr-context.sh" 9
+
+    [ "$status" -eq 0 ]
+    echo "$output" | jq -e --arg diff "$(expected_pr_diff)"$'\n' '.diff == $diff'
 }
 
 @test "pr-context.sh: the git fallback fails when the clone holds a different PR head" {

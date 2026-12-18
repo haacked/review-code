@@ -112,15 +112,18 @@ fetch_pr_metadata() {
     "${gh_cmd[@]}" --json number,title,body,url,author,headRefName,headRefOid,baseRefName,state,isCrossRepository
 }
 
-# Print the OID of the PR's base commit. gh pr view has a baseRefOid field only
-# from gh 2.63.0. An older gh rejects the whole --json call. The REST field
-# works on every gh version. Without a repo, gh api takes {owner}/{repo} from
-# the repo of the current directory.
+# Print the OID of the base commit of the PR at URL $1. gh pr view has a
+# baseRefOid field only from gh 2.63.0. An older gh rejects the whole --json
+# call. The REST field works on every gh version. gh api sends a request to
+# github.com unless --hostname names another host, so the host, owner, and repo
+# come from the PR's URL.
 fetch_pr_base_oid() {
-    local pr_number="$1"
-    local repo_spec="${2:-}"
-
-    gh api "repos/${repo_spec:-"{owner}/{repo}"}/pulls/${pr_number}" --jq '.base.sha'
+    if [[ ! "$1" =~ ^https?://([^/]+)/([^/]+)/([^/]+)/pull/([0-9]+)$ ]]; then
+        echo "the PR URL ${1} names no host, owner, repo, and PR number" >&2
+        return 1
+    fi
+    gh api --hostname "${BASH_REMATCH[1]}" \
+        "repos/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}/pulls/${BASH_REMATCH[4]}" --jq '.base.sha'
 }
 
 # Fetch PR diff
@@ -579,7 +582,10 @@ main() {
             exit 1
         fi
         local base_sha
-        base_sha=$(fetch_pr_base_oid "${pr_number}" "${repo_spec}" 2> "${gh_stderr}") || base_sha=""
+        if ! base_sha=$(fetch_pr_base_oid "${url}" 2> "${gh_stderr}"); then
+            error "Failed to fetch the base commit of PR #${pr_number}: $(< "${gh_stderr}")"
+            exit 1
+        fi
         diff=$(build_pr_diff_with_git "${pr_number}" "${repo_spec}" "${head_sha}" "${base_sha}" "${base_ref}") || exit 1
     fi
 
