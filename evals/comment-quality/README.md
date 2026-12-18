@@ -2,7 +2,7 @@
 
 This eval measures how long and how reviewer-like the finding quality pipeline makes public review comments. It runs recorded findings through the preflight gate, composer, wording lint with one composer repair, final gate, and one composer repair, using live `claude -p` calls.
 
-On the prompts at `2bf4e2c`, the pipeline withheld 1 to 3 findings per run and published the rest at an average of 71 to 133 words. On the prompts at `ec61396`, every run published every finding, at an average of 44 to 66 words, in the hedged register reviewers use. The current composer aims for two sentences and about 40 words of prose, and the gate sends a body back only when it runs past two sentences or 50 words. Runs publish every finding or all but one, at an average of 33 to 48 words.
+On the prompts at `2bf4e2c`, the pipeline withheld 1 to 3 findings per run and published the rest at an average of 71 to 133 words. On the prompts at `ec61396`, every run published every finding, at an average of 44 to 66 words, in the hedged register reviewers use. The current composer aims for two sentences and about 40 words of prose, and the gate sends a body back only when it runs past two sentences or 50 words. Runs publish every finding or all but one, at an average of 33 to 49 words.
 
 ## Fixtures
 
@@ -98,6 +98,19 @@ No published body on either side had a lint warning. The preflight gate sent eve
 The preflight gate passes most of the approved #113272 bodies, so a fixture that uses them as drafts reaches the lint repair. Build it with `jq '.cases |= map(.draft = .after)' tests/fixtures/finding-comments/pr-113272.json`. Two runs per side published all 12 findings, at 21 and 22 words per comment on `b653bed` and 23 and 24 on the current prompts. In each current run, the lint repair rewrote the "No test covers…" openers (cases 3, 4, and 6 in one run, case 6 in the other) and changed nothing else in those bodies. That call cost $0.10 and $0.12, against $0.04 for the voice pass and its preservation judge. The current runs cost $1.16 and $1.17 against $0.84 and $0.56, mostly because the final gate sent back case 6 for "the editability table", a phrase the preflight gate had passed in the same draft, and the repair added a second clause.
 
 The eval does not show what the change saves in the orchestrator. Without the voice pass, the orchestrator no longer dispatches the voice agent, compares every rewrite with its facts, or runs the preservation merge and its repair.
+
+### Merge order, verified asks, and triggers
+
+`653b380` tells reviewers not to report a merge or deploy order that the PR body already states, to check an ask such as "Can you confirm before merge that X?" themselves, to read a linked PR's diff with `gh pr diff`, and to state a trigger as the condition the code checks. It also tells reviewers and the composer not to use a code nickname as a plain English noun. These runs compare it against `caa873f`, its parent, on 2026-12-17:
+
+| Fixture | Prompts | Published | Words per comment | Composer repairs | Cost |
+| --- | --- | ---: | ---: | ---: | ---: |
+| #113272 | `caa873f` | 11 and 12 of 12 | 38 and 37 | 1 and 2 | $1.13 and $1.74 |
+| #113272 | `653b380` | 12 and 12 of 12 | 36 and 38 | 0 and 2 | $0.66 and $1.64 |
+| #121510 | `caa873f` | 7 and 7 of 7 | 49 and 45 | 4 and 2 | $0.78 and $0.51 |
+| #121510 | `653b380` | 7 and 7 of 7 | 41 and 44 | 3 and 1 | $0.69 and $0.41 |
+
+No published body on either side had a lint warning. One `caa873f` run withheld case 8 of #113272 when the recheck rejected its repaired body, and the other `caa873f` run sent one #113272 body to the lint repair. The `653b380` runs withheld nothing and needed no lint repair. The differences in length, repairs, and cost fall within the run-to-run variation that Limits describes, so the new rules did not make comments longer or costlier.
 
 ## Limits
 
