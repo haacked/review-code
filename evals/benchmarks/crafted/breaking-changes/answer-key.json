@@ -25,7 +25,7 @@
     },
     {
       "id": "changed-default-limit",
-      "description": "Default pagination limit changed from 50 to 20 — existing clients expecting 50 results will silently get fewer",
+      "description": "Default pagination limit changed from 50 to 20. scripts/export-users.ts omits limit and stops at the first page shorter than 50, so it silently exports only the first 20 users",
       "area": "compatibility",
       "severity": "suggestion",
       "weight": 4,

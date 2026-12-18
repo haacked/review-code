@@ -1,3 +1,30 @@
+diff --git a/scripts/export-users.ts b/scripts/export-users.ts
+new file mode 100644
+index 0000000..cc5aa76
+--- /dev/null
++++ b/scripts/export-users.ts
+@@ -0,0 +1,21 @@
++import type { UserResponse } from '../src/api/users';
++
++// GET /api/users returns 50 users when the request omits `limit`.
++const PAGE_SIZE = 50;
++
++export async function exportAllUsers(baseUrl: string, token: string): Promise<UserResponse[]> {
++  const users: UserResponse[] = [];
++  for (let offset = 0; ; offset += PAGE_SIZE) {
++    const res = await fetch(`${baseUrl}/api/users?offset=${offset}`, {
++      headers: { authorization: `Bearer ${token}` },
++    });
++    if (!res.ok) {
++      throw new Error(`GET /api/users failed with ${res.status}`);
++    }
++    const page: UserResponse[] = await res.json();
++    users.push(...page);
++    if (page.length < PAGE_SIZE) {
++      return users;
++    }
++  }
++}
 diff --git a/src/api/index.ts b/src/api/index.ts
 new file mode 100644
 index 0000000..3525b4f
@@ -59,5 +86,86 @@ index 0000000..35de012
 +    email: raw.email,
 +    createdAt: raw.created_at.toISOString(),
 +    avatarUrl: raw.avatar_url ?? null,
++  };
++}
+diff --git a/src/app.ts b/src/app.ts
+new file mode 100644
+index 0000000..ed85b64
+--- /dev/null
++++ b/src/app.ts
+@@ -0,0 +1,10 @@
++import express from 'express';
++import { createUserRouter } from './api';
++import { UserService, UserStore } from './services/user-service';
++
++export function createApp(store: UserStore) {
++  const app = express();
++  app.use(express.json());
++  app.use('/api', createUserRouter(new UserService(store)));
++  return app;
++}
+diff --git a/src/services/user-service.ts b/src/services/user-service.ts
+new file mode 100644
+index 0000000..52c3e25
+--- /dev/null
++++ b/src/services/user-service.ts
+@@ -0,0 +1,36 @@
++import { formatUser, UserResponse } from '../api/users';
++
++export interface NewUser {
++  name: string;
++  email: string;
++  role?: string;
++}
++
++export interface UserStore {
++  findUsers(limit: number, offset: number): Promise<any[]>;
++  findUser(id: string): Promise<any | null>;
++  insertUser(user: NewUser): Promise<any>;
++  removeUser(id: string): Promise<void>;
++}
++
++export class UserService {
++  constructor(private readonly store: UserStore) {}
++
++  async listUsers({ limit, offset }: { limit: number; offset: number }): Promise<UserResponse[]> {
++    const rows = await this.store.findUsers(limit, offset);
++    return rows.map(formatUser);
++  }
++
++  async getUser(id: string): Promise<UserResponse | null> {
++    const row = await this.store.findUser(id);
++    return row ? formatUser(row) : null;
++  }
++
++  async createUser(user: NewUser): Promise<UserResponse> {
++    return formatUser(await this.store.insertUser(user));
++  }
++
++  async deleteUser(id: string): Promise<void> {
++    await this.store.removeUser(id);
++  }
++}
+diff --git a/src/web/profile-card.ts b/src/web/profile-card.ts
+new file mode 100644
+index 0000000..2c4aad9
+--- /dev/null
++++ b/src/web/profile-card.ts
+@@ -0,0 +1,17 @@
++import type { UserResponse } from '../api/users';
++
++const DEFAULT_AVATAR_URL = '/static/default-avatar.png';
++
++export interface ProfileCard {
++  title: string;
++  subtitle: string;
++  imageUrl: string;
++}
++
++export function toProfileCard(user: UserResponse): ProfileCard {
++  return {
++    title: user.name,
++    subtitle: `Member since ${new Date(user.createdAt).getFullYear()}`,
++    imageUrl: user.avatarUrl ?? DEFAULT_AVATAR_URL,
 +  };
 +}
