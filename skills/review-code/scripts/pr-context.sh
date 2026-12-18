@@ -132,8 +132,8 @@ TOO_MANY_FILES_ERROR="HTTP 406: .*exceeded the maximum number of files"
 
 # Succeeds when the repo at $1 has every commit named in the later arguments.
 # The check runs in the isolated repo, which has no remote. In a partial clone,
-# a missing commit then fails the check instead of starting a lazy fetch, and
-# that fetch would record its filter in the clone's config.
+# a missing commit then fails the check instead of starting a lazy fetch.
+# That fetch would record its filter in the clone's config.
 has_commits() {
     local clone="$1" oid
     shift
@@ -213,7 +213,8 @@ can_build_pr_diff() {
     # to fetch them from. The diff-tree in the clone makes git fetch them from
     # the clone's promisor remotes: all trees of a commit in one fetch, and
     # all changed blobs in one fetch. That fetch writes no ref or FETCH_HEAD.
-    # Its patch is discarded, and the second listing decides.
+    # The script discards the diff-tree's patch. The second missing_pr_blobs
+    # call decides whether the clone now holds every tree and blob.
     # GIT_NO_REPLACE_OBJECTS keeps a replace ref from naming other trees.
     local missing
     if ! missing=$(missing_pr_blobs "${clone}" "${merge_base}" "${head_oid}" 2> /dev/null) || [[ -n "${missing}" ]]; then
@@ -244,8 +245,8 @@ missing_pr_blobs() {
 # the objects of the repo at $1 through its alternates file. That repo has no
 # config, attributes, grafts, replace refs, or shallow file, and env -i drops
 # the user's config files and GIT_* variables. Git's defaults then apply, as
-# they do in GitHub's diff, and the commits' recorded parents give the merge
-# base. Git takes the current directory as the work tree of GIT_DIR and reads
+# they do in GitHub's diff. The commits' recorded parents give the merge base.
+# Git takes the current directory as the work tree of GIT_DIR and reads
 # its .gitattributes, so git runs in the empty repo. The alternates file also
 # lists the directories in GIT_ALTERNATE_OBJECT_DIRECTORIES, which env -i
 # drops. The function body runs in a subshell, so its traps do not replace
