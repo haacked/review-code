@@ -514,11 +514,14 @@ setup() {
 # =============================================================================
 
 # Put a gh executable on PATH that answers every call main makes for PR 9.
-# GH_STUB_HEAD_OID and GH_STUB_BASE_OID override the head and base commits in
-# the metadata. When GH_STUB_HINT is set, every call that succeeds also prints
-# gh 2.105.0's polling hint on stderr. GH_STUB_FAIL_SITES lists the calls that
-# print GH_STUB_FAIL_TEXT on stderr and exit 1 instead.
-# Sites: metadata, diff, reviews, conversation, inline, threads, other.
+# GH_STUB_HEAD_OID overrides the head commit in the metadata.
+# GH_STUB_BASE_OID overrides the base commit that the REST pull request call
+# prints. The metadata call rejects a --json field it does not list, as gh
+# before 2.63.0 rejects baseRefOid. When GH_STUB_HINT is set, every call that
+# succeeds also prints gh 2.105.0's polling hint on stderr.
+# GH_STUB_FAIL_SITES lists the calls that print GH_STUB_FAIL_TEXT on stderr and
+# exit 1 instead.
+# Sites: metadata, diff, base, reviews, conversation, inline, threads, other.
 install_pr_context_gh_stub() {
     GH_STUB_HINT_FILE="$PROJECT_ROOT/tests/fixtures/gh-hint.txt"
     export GH_STUB_HINT_FILE
@@ -532,6 +535,7 @@ case "$args" in
     *"--json reviews"*) site=reviews ;;
     *"pr view 9"*) site=metadata ;;
     *"pr diff 9"*) site=diff ;;
+    *"pulls/9 --jq .base.sha"*) site=base ;;
     *"issues/9/comments"*) site=conversation ;;
     *"pulls/9/comments"*) site=inline ;;
     *) site=other ;;
@@ -544,16 +548,24 @@ fi
 
 case "$site" in
     metadata)
-        # Like gh, print only the fields that --json names.
+        # Like gh, print only the fields that --json names. Exit 1 when it
+        # names a field that is not in this object.
         jq -nc \
             --arg fields "${args##*--json }" \
             --arg head "${GH_STUB_HEAD_OID:-0123456789abcdef0123456789abcdef01234567}" \
-            --arg base "${GH_STUB_BASE_OID:-89abcdef0123456789abcdef0123456789abcdef}" \
-            '{"number":9,"title":"Add widget","body":"Adds a widget.","url":"https://github.com/owner/repo/pull/9","author":{"login":"alice"},"headRefName":"widget","headRefOid":$head,"baseRefName":"main","baseRefOid":$base,"state":"OPEN","isCrossRepository":false}
-            | with_entries(select(.key as $key | $fields | split(",") | index($key)))'
+            '{"number":9,"title":"Add widget","body":"Adds a widget.","url":"https://github.com/owner/repo/pull/9","author":{"login":"alice"},"headRefName":"widget","headRefOid":$head,"baseRefName":"main","state":"OPEN","isCrossRepository":false}
+            | ($fields | split(",")) as $names
+            | ($names - keys) as $unknown
+            | if $unknown == []
+              then with_entries(select(.key as $key | $names | index($key)))
+              else "Unknown JSON field: \"\($unknown[0])\"\n" | halt_error(1)
+              end'
         ;;
     diff)
         printf '%s\n' 'diff --git a/f.py b/f.py' '--- a/f.py' '+++ b/f.py' '@@ -1 +1 @@' '-old' '+new'
+        ;;
+    base)
+        printf '%s\n' "${GH_STUB_BASE_OID:-89abcdef0123456789abcdef0123456789abcdef}"
         ;;
     reviews)
         echo '{"reviews":[]}'
@@ -730,15 +742,19 @@ run_pr_context() {
 }
 
 # Run the fallback from the directory $1 and assert that it prints the diff
-# GitHub serves for the PR, and that it leaves the refs of the repo at $1
-# unchanged and writes no FETCH_HEAD there.
+# GitHub serves for the PR, that it leaves the refs of the repo at $1
+# unchanged and writes no FETCH_HEAD there, and that it removes every temp
+# file and repo it creates.
 assert_fallback_diff_matches_github() {
     cd "$1"
     local refs_before
     refs_before=$(git for-each-ref)
+    export TMPDIR="$BATS_TEST_TMPDIR/script-tmp"
+    mkdir -p "$TMPDIR"
     run_pr_context
 
     [ "$status" -eq 0 ]
+    [ -z "$(ls -A "$TMPDIR")" ]
     [ "$(git for-each-ref)" = "$refs_before" ]
     [ ! -e "$(git rev-parse --git-path FETCH_HEAD)" ]
     echo "$output" | jq -e --arg diff "$(expected_pr_diff)"$'\n' '.diff == $diff'

@@ -109,7 +109,18 @@ fetch_pr_metadata() {
         gh_cmd+=(--repo "${repo_spec}")
     fi
 
-    "${gh_cmd[@]}" --json number,title,body,url,author,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository
+    "${gh_cmd[@]}" --json number,title,body,url,author,headRefName,headRefOid,baseRefName,state,isCrossRepository
+}
+
+# Print the OID of the PR's base commit. gh pr view has a baseRefOid field only
+# from gh 2.63.0. An older gh rejects the whole --json call. The REST field
+# works on every gh version. Without a repo, gh api takes {owner}/{repo} from
+# the repo of the current directory.
+fetch_pr_base_oid() {
+    local pr_number="$1"
+    local repo_spec="${2:-}"
+
+    gh api "repos/${repo_spec:-"{owner}/{repo}"}/pulls/${pr_number}" --jq '.base.sha'
 }
 
 # Fetch PR diff
@@ -142,11 +153,12 @@ has_commits() {
     done
 }
 
-# Succeeds when the repo at $1 can give the PR's diff as GitHub computes it:
-# the repo has full history, holds both commits after fetching each one it
-# lacks from origin, finds a merge base for them, and holds every tree and
-# blob the diff reads after fetching each one it lacks from its promisor
-# remotes. Otherwise warns with the reason.
+# Fetches into the repo at $1 the commits, trees, and blobs that the PR's diff
+# reads and that the repo lacks. Succeeds when the repo can then give the diff
+# as GitHub computes it: the repo has full history, holds both commits after
+# fetching each one it lacks from origin, finds a merge base for them, and
+# holds every tree and blob the diff reads after fetching each one it lacks
+# from its promisor remotes. Otherwise warns with the reason.
 #
 # The fetch writes only objects, because the repo can be a checkout that
 # another process is working in. --refmap= stops git from updating the
@@ -156,7 +168,7 @@ has_commits() {
 # not match the OIDs from the PR metadata.
 # Args: $1 = repo path, $2 = PR number, $3 = head OID, $4 = base OID,
 #       $5 = base branch name
-can_build_pr_diff() {
+fetch_pr_objects() {
     local clone="$1" pr_number="$2" head_oid="$3" base_oid="$4" base_ref="$5"
 
     # A shallow boundary can hide the real merge base while git still finds an
@@ -255,7 +267,8 @@ git_isolated() (
     clone="$1"
     shift
     objects=$(cd "${clone}" && cd "$(git rev-parse --git-path objects)" && pwd -P) || exit 1
-    tmp=$(mktemp -d) || exit 1
+    # macOS mktemp ignores TMPDIR without a template.
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/pr-context.XXXXXX") || exit 1
     trap 'rm -rf "${tmp}"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
@@ -288,7 +301,7 @@ git_pr_diff() {
 
 # Build the PR diff with git, for when GitHub refuses to serve it. Tries the
 # clone that repos.conf maps to owner/repo, then the repo of the current
-# directory, and prints the diff from the first where can_build_pr_diff and
+# directory, and prints the diff from the first where fetch_pr_objects and
 # git_pr_diff both succeed.
 # Args: $1 = PR number, $2 = owner/repo, $3 = head OID, $4 = base OID,
 #       $5 = base branch name
@@ -316,7 +329,7 @@ build_pr_diff_with_git() {
     local candidate diff
     for candidate in "${mapped}" "${current}"; do
         [[ -n "${candidate}" ]] || continue
-        can_build_pr_diff "${candidate}" "${pr_number}" "${head_oid}" "${base_oid}" "${base_ref}" || continue
+        fetch_pr_objects "${candidate}" "${pr_number}" "${head_oid}" "${base_oid}" "${base_ref}" || continue
         warning "${refused}. Building it with git in ${candidate}."
         if diff=$(git_pr_diff "${candidate}" "${base_oid}" "${head_oid}"); then
             printf '%s\n' "${diff}"
@@ -508,7 +521,7 @@ main() {
     # file so that only stdout is parsed. gh's text reaches the error message
     # only when the command fails.
     local gh_stderr
-    gh_stderr=$(mktemp)
+    gh_stderr=$(mktemp "${TMPDIR:-/tmp}/pr-context.XXXXXX")
     # shellcheck disable=SC2064  # expand gh_stderr now, while it is in scope
     trap "rm -f '${gh_stderr}'" EXIT
 
@@ -537,8 +550,6 @@ main() {
     is_fork=$(echo "${metadata}" | jq -r '.isCrossRepository // false')
     local head_sha
     head_sha=$(echo "${metadata}" | jq -r '.headRefOid // ""')
-    local base_sha
-    base_sha=$(echo "${metadata}" | jq -r '.baseRefOid // ""')
 
     # Extract org/repo from URL if not already set
     if [[ -z "${org}" ]]; then
@@ -567,6 +578,8 @@ main() {
             error "Failed to fetch PR diff for #${pr_number}: $(< "${gh_stderr}")"
             exit 1
         fi
+        local base_sha
+        base_sha=$(fetch_pr_base_oid "${pr_number}" "${repo_spec}" 2> "${gh_stderr}") || base_sha=""
         diff=$(build_pr_diff_with_git "${pr_number}" "${repo_spec}" "${head_sha}" "${base_sha}" "${base_ref}") || exit 1
     fi
 
