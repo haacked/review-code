@@ -45,7 +45,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EVALS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${EVALS_DIR}/.." && pwd)"
 TARGET_REPO="${EVAL_TARGET_REPO:-${REPO_ROOT}}"
-REGISTRY="${EVALS_DIR}/benchmarks/registry.json"
 RESULTS_DIR="${EVALS_DIR}/results"
 REVIEW_ARGS=""
 BASELINE_PROMPT="${EVALS_DIR}/prompts/baseline.md"
@@ -214,38 +213,39 @@ run_pr_benchmark() {
     local pr_url="$4"
     local budget="${5:-}"
 
-    # Extract org/repo/number from the PR URL (lowercase for file lookup)
-    local org repo pr_number
-    org=$(echo "${pr_url}" | sed -E 's#.*/([^/]+)/([^/]+)/pull/([0-9]+)#\1#' | tr '[:upper:]' '[:lower:]')
-    repo=$(echo "${pr_url}" | sed -E 's#.*/([^/]+)/([^/]+)/pull/([0-9]+)#\2#' | tr '[:upper:]' '[:lower:]')
-    pr_number=$(echo "${pr_url}" | sed -E 's#.*/([^/]+)/([^/]+)/pull/([0-9]+)#\3#')
+    local pr_org pr_repo pr_number
+    if ! parse_benchmark_pr_url "${pr_url}"; then
+        echo "  Error: ${pr_url} is not a GitHub PR URL" >&2
+        return 1
+    fi
 
     echo "  Reviewing PR ${pr_url}…"
 
     # If the benchmark has a frozen diff, tell the reviewer to use it instead of
     # fetching the latest diff from GitHub. This lets us evaluate against the
     # original (pre-fix) code even after the PR author pushes corrections.
-    local frozen_diff
+    local frozen_diff source_sha
     frozen_diff=$(jq -r '.frozen_diff // false' "${bench_dir}/metadata.json" 2> /dev/null)
+    source_sha=$(jq -r '.source_sha // ""' "${bench_dir}/metadata.json" 2> /dev/null)
 
+    # A frozen diff alone leaves the checkout on the PR's current head. Agents
+    # verify every line by reading the file there. On an open PR that means they
+    # read the author's later corrections and drop the findings the answer key
+    # expects. source_sha pins the checkout to the commit the diff came from, so
+    # this function refuses a frozen fixture without one.
     local frozen_env=()
     if [[ "${frozen_diff}" == "true" ]]; then
-        if [[ -f "${bench_dir}/diff.patch" ]]; then
-            frozen_env=(REVIEW_CODE_FROZEN_DIFF="${bench_dir}/diff.patch")
-            echo "  Using frozen diff from ${bench_dir}/diff.patch"
-        else
+        if [[ -z "${source_sha}" ]]; then
+            echo "  Error: frozen_diff is true but metadata.json has no source_sha" >&2
+            return 1
+        fi
+        if [[ ! -f "${bench_dir}/diff.patch" ]]; then
             echo "  Error: frozen_diff is true but ${bench_dir}/diff.patch not found" >&2
             return 1
         fi
+        frozen_env=(REVIEW_CODE_FROZEN_DIFF="${bench_dir}/diff.patch")
+        echo "  Using frozen diff from ${bench_dir}/diff.patch"
     fi
-
-    # A frozen diff alone leaves the checkout on the PR's current head, and
-    # agents verify every line by reading the file there. On an open PR that
-    # means they read the author's later corrections and drop the findings the
-    # answer key expects. source_sha pins the checkout to the commit the diff
-    # was taken from.
-    local source_sha
-    source_sha=$(jq -r '.source_sha // ""' "${bench_dir}/metadata.json" 2> /dev/null)
     if [[ -n "${source_sha}" ]]; then
         frozen_env+=(REVIEW_CODE_PR_SHA="${source_sha}")
         echo "  Pinning checkout to ${source_sha}"
@@ -282,7 +282,7 @@ run_pr_benchmark() {
     done < <(find "${REVIEW_CODE_WORKTREE_DIR}" -mindepth 3 -maxdepth 3 -type d 2> /dev/null)
 
     # The review file is saved under the PR's org/repo
-    local review_file="${REVIEW_CODE_REVIEW_DIR}/${org}/${repo}/pr-${pr_number}.md"
+    local review_file="${REVIEW_CODE_REVIEW_DIR}/${pr_org}/${pr_repo}/pr-${pr_number}.md"
     if [[ -f "${review_file}" ]]; then
         cp "${review_file}" "${result_dir}/review.md"
         echo "  Review saved to ${result_dir}/review.md"
@@ -290,7 +290,7 @@ run_pr_benchmark() {
         echo "  Warning: review file not found at ${review_file}" >&2
         # Fallback: search for any file matching the PR number
         local found
-        found=$(find "${REVIEW_CODE_REVIEW_DIR}/${org}/${repo}" -name "*${pr_number}*" -type f 2> /dev/null | head -1)
+        found=$(find "${REVIEW_CODE_REVIEW_DIR}/${pr_org}/${pr_repo}" -name "*${pr_number}*" -type f 2> /dev/null | head -1)
         if [[ -n "${found}" ]]; then
             cp "${found}" "${result_dir}/review.md"
             echo "  Found review at ${found}"
