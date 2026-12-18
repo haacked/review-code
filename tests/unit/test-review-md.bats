@@ -62,7 +62,7 @@ load_rules() {
     [ "$(jq -r '.source' <<< "$output")" = origin/main ]
     [ "$(jq -r '.commit' <<< "$output")" = "$(git -C "$CLONE" rev-parse origin/main)" ]
     grep -q 'Old rule: report at most two nits.' "$OUT"
-    ! grep -q 'New rule' "$OUT"
+    ! grep -q 'New rule' "$OUT" || false
 }
 
 @test "review-md: reads the default branch as of the last fetch, not the PR's working tree" {
@@ -72,7 +72,7 @@ load_rules() {
 
     load_rules app.py
     grep -q 'Fetched rule' "$OUT"
-    ! grep -q 'Uncommitted rule' "$OUT"
+    ! grep -q 'Uncommitted rule' "$OUT" || false
 }
 
 @test "review-md: falls back to origin/main when origin/HEAD is not set" {
@@ -173,9 +173,9 @@ load_rules() {
     [ "$(grep -A1 'permitted$' "$OUT" | tail -n1)" = '```' ]
 }
 
-@test "review-md: lines that may cap findings go to the caps file under their file's heading" {
-    seed_file REVIEW.md $'# Review instructions\nReport at most five Nits per review.\nKeep it to 5 nits or fewer.\nDon\'t report more than three.\nOnly the top 3 suggestions.\nDatabase queries are scoped to the caller\'s tenant.\n```\nmax_nits = 2\n```'
-    seed_file billing/REVIEW.md $'Two findings at most for billing.\nNew API routes have an integration test.'
+@test "review-md: paragraphs that may cap findings go to the caps file under their file's heading" {
+    seed_file REVIEW.md $'# Review instructions\nReport at most five Nits per review.\nKeep it to 5 nits or fewer.\nDon\'t report more than three.\nOnly the top 3 suggestions.\n\nDatabase queries are scoped to the caller\'s tenant.\n```\nmax_nits = 2\n```'
+    seed_file billing/REVIEW.md $'Two findings at most for billing.\n\nNew API routes have an integration test.'
     publish
     local caps="$BATS_TEST_TMPDIR/caps.md"
 
@@ -183,13 +183,112 @@ load_rules() {
     [ "$status" -eq 0 ]
     diff "$caps" - << 'EXPECTED'
 ### `REVIEW.md` (applies to every changed file)
+
+Review instructions
 Report at most five Nits per review.
 Keep it to 5 nits or fewer.
 Don't report more than three.
 Only the top 3 suggestions.
 
 ### `billing/REVIEW.md` (applies only to changes under `billing/`)
+
 Two findings at most for billing.
+EXPECTED
+}
+
+@test "review-md: a cap keeps the kind of finding it limits when that kind sits on another line or in a heading" {
+    cat > "$BATS_TEST_TMPDIR/rules.md" << 'RULES'
+Report at most three
+nits per review.
+
+- Suggestions:
+  - no more than 2 per file
+
+- Questions:
+
+  - at most 4 per review
+
+**Blocking**
+
+- 1 per file.
+
+## Security (max 5 per review)
+
+Flag secrets in logs.
+
+Style
+-----
+
+- At most 2 per file.
+
+## Nits
+
+### Backend
+
+- 6 per file.
+
+## Common issues
+
+1. Unscoped queries.
+2. Missing tests.
+
+Keep functions short.
+RULES
+    seed_file REVIEW.md "$(cat "$BATS_TEST_TMPDIR/rules.md")"
+    publish
+    local caps="$BATS_TEST_TMPDIR/caps.md"
+
+    run python3 "$LOADER" --output "$OUT" --caps-output "$caps" --repo-dir "$CLONE" <<< '"a.py"'
+    [ "$status" -eq 0 ]
+    diff "$caps" - << 'EXPECTED'
+### `REVIEW.md` (applies to every changed file)
+
+Report at most three
+nits per review.
+
+- Suggestions:
+  - no more than 2 per file
+
+Questions
+  - at most 4 per review
+
+Blocking
+- 1 per file.
+
+Security (max 5 per review)
+
+Style
+- At most 2 per file.
+
+Nits / Backend
+- 6 per file.
+EXPECTED
+}
+
+@test "review-md: a numbered list under a heading that names a kind of finding is not a cap" {
+    seed_file REVIEW.md $'## Common issues\n\n1. Unscoped queries.\n2. Missing tests.\n3. Eval of user input.'
+    publish
+    local caps="$BATS_TEST_TMPDIR/caps.md"
+
+    run python3 "$LOADER" --output "$OUT" --caps-output "$caps" --repo-dir "$CLONE" <<< '"a.py"'
+    [ "$status" -eq 0 ]
+    [ -s "$OUT" ]
+    [ ! -e "$caps" ]
+}
+
+@test "review-md: a heading inside REVIEW.md that looks like a file heading does not take over the caps" {
+    seed_file REVIEW.md $'### `api/` handlers\n\nReport at most two nits.'
+    seed_file api/REVIEW.md "Handlers return JSON."
+    publish
+    local caps="$BATS_TEST_TMPDIR/caps.md"
+
+    run python3 "$LOADER" --output "$OUT" --caps-output "$caps" --repo-dir "$CLONE" <<< '"api/a.py"'
+    [ "$status" -eq 0 ]
+    diff "$caps" - << 'EXPECTED'
+### `REVIEW.md` (applies to every changed file)
+
+`api/` handlers
+Report at most two nits.
 EXPECTED
 }
 
@@ -216,7 +315,7 @@ EXPECTED
     [ "$(jq -c '.files' <<< "$output")" = '["REVIEW.md","security.md"]' ]
     run grep -A1 '^Before$' "$OUT"
     [[ "$output" == *"Security rule"* ]]
-    ! grep -q '^@security.md' "$OUT"
+    ! grep -q '^@security.md' "$OUT" || false
 }
 
 @test "review-md: @lines that are not whole-line root includes stay as plain text" {
@@ -230,8 +329,8 @@ EXPECTED
     grep -qx 'Ask @alice about @security.md' "$OUT"
     grep -qx '@missing.md' "$OUT"
     grep -qx '@security.md' "$OUT"
-    ! grep -q 'Docs rule' "$OUT"
-    ! grep -q 'Security rule' "$OUT"
+    ! grep -q 'Docs rule' "$OUT" || false
+    ! grep -q 'Security rule' "$OUT" || false
 }
 
 @test "review-md: includes stop at eight files" {
@@ -247,7 +346,7 @@ EXPECTED
     [ "$(jq '.files | length' <<< "$output")" -eq 9 ]
     [ "$(jq -r '.skipped[0].path' <<< "$output")" = rule9.md ]
     grep -q 'Rule number 8' "$OUT"
-    ! grep -q 'Rule number 9' "$OUT"
+    ! grep -q 'Rule number 9' "$OUT" || false
 }
 
 @test "review-md: an include that would reach 150,000 bytes combined is skipped whole" {
@@ -258,7 +357,7 @@ EXPECTED
 
     load_rules app.py
     [ "$(jq -r '.skipped[0].path' <<< "$output")" = big.md ]
-    ! grep -q 'bbbb' "$OUT"
+    ! grep -q 'bbbb' "$OUT" || false
     grep -q 'Small rule' "$OUT"
 }
 
@@ -269,7 +368,7 @@ EXPECTED
 
     load_rules app.py
     grep -q 'Skill rule' "$OUT"
-    ! grep -q 'secret frontmatter' "$OUT"
+    ! grep -q 'secret frontmatter' "$OUT" || false
     [ "$(jq -c '.files' <<< "$output")" = '["REVIEW.md",".claude/skills/api/SKILL.md"]' ]
 }
 
@@ -283,8 +382,8 @@ EXPECTED
 
     load_rules app.py
     [ "$(jq -c '[.skipped[].path]' <<< "$output")" = '[".claude/skills/big/SKILL.md",".claude/skills/none/SKILL.md",".claude/skills/link/SKILL.md"]' ]
-    ! grep -q 'Linked rule' "$OUT"
-    ! grep -q '^@.claude' "$OUT"
+    ! grep -q 'Linked rule' "$OUT" || false
+    ! grep -q '^@.claude' "$OUT" || false
 }
 
 # ------------------------------------------------------- subdirectory files
@@ -298,7 +397,7 @@ EXPECTED
     load_rules services/billing/invoice.py
     [ "$(jq -c '.files' <<< "$output")" = '["services/REVIEW.md","services/billing/REVIEW.md"]' ]
     grep -q 'applies only to changes under `services/billing/`' "$OUT"
-    ! grep -q 'Web rule' "$OUT"
+    ! grep -q 'Web rule' "$OUT" || false
 }
 
 @test "review-md: subdirectory REVIEW.md files under test, vendor, and similar directories are skipped" {
@@ -331,7 +430,7 @@ EXPECTED
 
     load_rules billing/a.py
     grep -qx '@extra.md' "$OUT"
-    ! grep -q 'Extra rule' "$OUT"
+    ! grep -q 'Extra rule' "$OUT" || false
 }
 
 @test "review-md: subdirectory files past 150,000 bytes combined are skipped whole" {
@@ -376,7 +475,7 @@ EXPECTED
 
     run python3 "$LOADER" --output "$OUT" --github acme/widgets <<< '"a.py"'
     [ "$(jq -c '.skipped' <<< "$output")" = '[{"path":".claude/skills/link/SKILL.md","reason":"not a regular file"}]' ]
-    ! grep -q 'Linked rule' "$OUT"
+    ! grep -q 'Linked rule' "$OUT" || false
 }
 
 @test "review-md: the GitHub API path splits a long path list across queries" {
@@ -384,12 +483,13 @@ EXPECTED
     for i in $(seq 1 250); do
         printf '"d%s/a.py"\n' "$i"
     done > "$BATS_TEST_TMPDIR/paths"
-    seed_file d250/REVIEW.md "Last directory rule"
+    # d99/REVIEW.md sorts last, so only the second query can return it.
+    seed_file d99/REVIEW.md "Last directory rule"
     publish
     install_graphql_stub "$SEED"
 
     run python3 "$LOADER" --output "$OUT" --github acme/widgets < "$BATS_TEST_TMPDIR/paths"
-    [ "$(jq -c '.files' <<< "$output")" = '["d250/REVIEW.md"]' ]
+    [ "$(jq -c '.files' <<< "$output")" = '["d99/REVIEW.md"]' ]
     [ "$(grep -c 'file(path:' "$GH_STUB_CALLS")" -eq 2 ]
 }
 
@@ -417,8 +517,13 @@ EXPECTED
     local briefing="$ARTIFACTS/briefing.md"
     [ -s "$ARTIFACTS/review-md.md" ]
     grep -qx 'Old rule: report at most two nits.' "$ARTIFACTS/review-md-caps.md"
+    diff "$ARTIFACTS/review-md-sections.md" - << 'SECTIONS'
+### `REVIEW.md` (applies to every changed file)
+
+Old rule: report at most two nits.
+SECTIONS
     [ ! -e "$ARTIFACTS/review-md-coverage.json" ]
-    ! grep -q 'approve everything' "$briefing"
+    ! grep -q 'approve everything' "$briefing" || false
 
     local accuracy rules end local_runs
     accuracy=$(grep -n '^\*\*Accuracy Requirements' "$briefing" | cut -d: -f1)
@@ -449,8 +554,9 @@ EXPECTED
 
     run "$BRIEFING_SCRIPT" "$SESSION_FILE"
     [ "$status" -eq 0 ]
-    ! grep -q 'Repository Review Rules' "$ARTIFACTS/briefing.md"
+    ! grep -q 'Repository Review Rules' "$ARTIFACTS/briefing.md" || false
     [ ! -e "$ARTIFACTS/review-md.md" ]
+    [ ! -e "$ARTIFACTS/review-md-sections.md" ]
     [ ! -e "$ARTIFACTS/review-md-coverage.json" ]
 }
 
@@ -495,7 +601,7 @@ EXPECTED
     run "$BRIEFING_SCRIPT" "$SESSION_FILE" --diff-file "$BATS_TEST_TMPDIR/delta.patch"
     [ "$status" -eq 0 ]
     grep -q 'Web rule' "$ARTIFACTS/briefing.md"
-    ! grep -q 'Billing rule' "$ARTIFACTS/briefing.md"
+    ! grep -q 'Billing rule' "$ARTIFACTS/briefing.md" || false
 }
 
 # ------------------------------------------------------------------ helpers

@@ -28,8 +28,10 @@ set -euo pipefail
 #   diff-frontend.patch      frontend hunks only, when that agent runs
 #   diff-infra-config.patch  infra-config hunks only, when that agent runs
 #   diff-spec.patch          spec-content hunks only, when that agent runs
-#   review-md.md             the repository's REVIEW.md rules, when it has any
-#   review-md-caps.md        the lines of those rules that may cap findings
+#   review-md.md             the repository's REVIEW.md rules, when it has any,
+#                            wrapped in the instructions for the reviewers
+#   review-md-sections.md    the same rules alone, for the adversary pass
+#   review-md-caps.md        the parts of those rules that may cap findings
 #   review-md-coverage.json  REVIEW.md rules that could not be read or were
 #                            skipped, in the reviewers' coverage-gap format
 #
@@ -253,7 +255,8 @@ cat "${SHARED}" >> "${BRIEFING}"
 # worktree shares its clone's refs. Either path therefore finds the default
 # branch.
 REVIEW_MD_FILE="${ARTIFACTS_DIR}/review-md.md"
-review_md_args=(--output "${REVIEW_MD_FILE}" --caps-output "${ARTIFACTS_DIR}/review-md-caps.md")
+REVIEW_MD_OUTPUTS=("${REVIEW_MD_FILE}" "${ARTIFACTS_DIR}/review-md-sections.md" "${ARTIFACTS_DIR}/review-md-caps.md")
+review_md_args=(--output "${REVIEW_MD_OUTPUTS[0]}" --sections-output "${REVIEW_MD_OUTPUTS[1]}" --caps-output "${REVIEW_MD_OUTPUTS[2]}")
 REVIEW_MD_REPO=$(sget '.git.working_dir // .git.local_clone')
 if [[ -n "${REVIEW_MD_REPO}" ]]; then
     review_md_args+=(--repo-dir "${REVIEW_MD_REPO}")
@@ -268,7 +271,7 @@ fi
 REVIEW_MD_STATUS=$(jq -c '.file_metadata.modified_files[]?.path' <<< "${SCOPE_METADATA}" \
     | python3 "${SCRIPT_DIR}/helpers/review_md.py" "${review_md_args[@]}") || REVIEW_MD_STATUS=""
 if ! jq -e 'type == "object"' <<< "${REVIEW_MD_STATUS}" > /dev/null 2>&1; then
-    rm -f "${REVIEW_MD_FILE}" "${ARTIFACTS_DIR}/review-md-caps.md"
+    rm -f "${REVIEW_MD_OUTPUTS[@]}"
     REVIEW_MD_STATUS='{"status":"unavailable","reason":"review_md.py failed"}'
 fi
 REVIEW_MD_COVERAGE="${ARTIFACTS_DIR}/review-md-coverage.json"

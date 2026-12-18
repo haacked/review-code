@@ -7,13 +7,15 @@ checkout, or the checkout cannot read the files, the GitHub API supplies the
 default branch's current head.
 
 Usage:
-    review_md.py --output <file> [--caps-output <file>] [--repo-dir <dir>]
-        [--github <org/repo>]
+    review_md.py --output <file> [--sections-output <file>]
+        [--caps-output <file>] [--repo-dir <dir>] [--github <org/repo>]
         < changed paths, one JSON string per line
 
-Writes the rendered rules to --output, and the lines that may cap the number
-of findings to --caps-output. Deletes either file when it would be empty.
-Prints a JSON status object.
+Writes the rules, wrapped in the instructions for the domain reviewers, to
+--output. Writes the rules alone, one section per REVIEW.md, to
+--sections-output. Writes the parts of the rules that may cap the number of
+findings to --caps-output. Deletes each file when it would be empty. Prints a
+JSON status object.
 """
 
 from __future__ import annotations
@@ -84,10 +86,15 @@ SKIPPED_DIRS = frozenset(
 INCLUDE_LINE = re.compile(r"^@(\S+)$")
 ROOT_FILE = re.compile(r"^(?!\.\.?$)[^/]+$")
 SKILL_FILE = re.compile(r"^\.claude/skills/[^/]+/SKILL\.md$")
+HEADING = re.compile(r"^ {0,3}(#{1,6})(\s|$)")
+SETEXT_UNDERLINE = re.compile(r"^ {0,3}(=+|-+)\s*$")
+LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+BOLD_LINE = re.compile(r"^(\*\*|__)(.+)\1:?$")
 
-# A line that names a count and either a limit or a kind of finding may cap the
-# findings of the whole review. An extra line costs little. A missed cap is
-# never applied.
+# A paragraph or list that names a count and either a limit or a kind of
+# finding may cap the findings of the whole review. An extra paragraph costs
+# little.
+# A missed cap is never applied.
 COUNT = re.compile(
     r"\b(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven"
     r"|twelve|fifteen|twenty)\b",
@@ -250,7 +257,7 @@ class GitHubSource:
 
 def load_from_sources(
     repo_dir: str | None, github: str | None, changed_paths: list[str]
-) -> tuple[str, dict]:
+) -> tuple[dict[str, str], dict]:
     """Load from the local clone, and from GitHub when the clone cannot supply the files."""
     sources = []
     if repo_dir:
@@ -288,25 +295,75 @@ def close_open_fence(text: str) -> str:
     return f"{text}\n{opener}" if opener else text
 
 
-def cap_lines(rendered: str) -> str:
-    """Return the prose lines that may cap findings, each under its file's heading."""
-    out: list[str] = []
-    heading = ""
-    for _, line, kind in walk_fences(rendered.splitlines()):
-        if kind != "prose":
-            continue
-        if line.startswith("### `"):
-            heading = line
-        elif heading and COUNT.search(line) and CAP_HINT.search(line):
-            if heading not in out:
-                out += ["", heading] if out else [heading]
-            out.append(line)
-    return "\n".join(out) + "\n" if out else ""
+def cap_blocks(text: str) -> list[str]:
+    """Return the blocks of one rules file that may cap findings.
+
+    A cap's count and the kind of finding it limits can sit on different lines
+    of one paragraph or list, or the kind can sit in a heading above it. Each
+    block keeps every line of its paragraph or list, under the path of its
+    enclosing headings. A one-line block that is bold or ends with a colon
+    labels the block after it. The path is plain text, so the only headings in
+    the caps file are the loader's own per-file headings.
+    """
+    blocks: list[str] = []
+    headings: list[tuple[int, str]] = []
+    label = ""
+    shown = ""
+    lines: list[str] = []
+
+    def context() -> str:
+        return " / ".join([text for _, text in headings] + ([label] if label else []))
+
+    def emit(body: list[str]) -> None:
+        nonlocal shown
+        path = context()
+        prefix = [path] if path and path != shown else []
+        shown = path
+        blocks.append("\n".join([*prefix, *body]))
+
+    def is_cap(counted: str, hinted: str) -> bool:
+        return bool(COUNT.search(counted) and CAP_HINT.search(hinted))
+
+    def flush() -> None:
+        nonlocal label
+        if not lines:
+            return
+        counted = " ".join(LIST_MARKER.sub("", line) for line in lines)
+        if is_cap(counted, f"{context()} {' '.join(lines)}"):
+            emit(lines)
+        only = LIST_MARKER.sub("", lines[0]).strip() if len(lines) == 1 else ""
+        bold = BOLD_LINE.match(only)
+        label = bold[2] if bold else only[:-1] if only.endswith(":") else ""
+        lines.clear()
+
+    def open_heading(level: int, heading: str) -> None:
+        nonlocal label
+        while headings and headings[-1][0] >= level:
+            headings.pop()
+        headings.append((level, heading))
+        label = ""
+        if is_cap(heading, heading):
+            emit([])
+
+    for _, line, kind in walk_fences(text.splitlines()):
+        if kind != "prose" or not line.strip():
+            flush()
+        elif atx := HEADING.match(line):
+            flush()
+            open_heading(len(atx[1]), line.strip().lstrip("#").strip())
+        elif lines and (underline := SETEXT_UNDERLINE.match(line)):
+            heading = " ".join(part.strip() for part in lines)
+            lines.clear()
+            open_heading(1 if underline[1][0] == "=" else 2, heading)
+        else:
+            lines.append(line)
+    flush()
+    return blocks
 
 
-def section(path: str, scope: str, body: bytes | str) -> str:
+def section(path: str, scope: str, body: bytes | str) -> tuple[str, str]:
     text = body.decode(errors="replace") if isinstance(body, bytes) else body
-    return f"### `{path}` ({scope})\n\n{close_open_fence(text.rstrip())}\n"
+    return f"### `{path}` ({scope})", close_open_fence(text.rstrip())
 
 
 def size_problem(mode: str, size: int, limit: int, what: str) -> str | None:
@@ -384,7 +441,13 @@ def expand_includes(text: str, source, skipped: list[dict]) -> tuple[str, list[s
     return "".join(lines), list(included)
 
 
-def load(source, changed_paths: list[str]) -> tuple[str, dict]:
+def load(source, changed_paths: list[str]) -> tuple[dict[str, str], dict]:
+    """Return the text of each output, keyed by output name, and a status.
+
+    "briefing" wraps the sections in the instructions for the domain reviewers,
+    "sections" holds the sections alone, and "caps" holds the blocks that may
+    cap findings. An output with nothing to say is an empty string.
+    """
     status = {"source": source.source.replace("`", ""), "commit": source.commit}
     files: list[str] = []
     skipped: list[dict] = []
@@ -423,9 +486,20 @@ def load(source, changed_paths: list[str]) -> tuple[str, dict]:
         status="loaded" if sections else "absent", files=files, skipped=skipped
     )
     if not sections:
-        return "", status
+        return {}, status
+    rules = "\n".join(f"{heading}\n\n{text}\n" for heading, text in sections)
     preamble = PREAMBLE.format(source=source.source, commit=source.commit[:12])
-    return "\n".join([preamble, *sections, END_MARKER]) + "\n", status
+    caps = [
+        "\n\n".join([heading, *blocks])
+        for heading, text in sections
+        if (blocks := cap_blocks(text))
+    ]
+    outputs = {
+        "briefing": f"{preamble}\n{rules}\n{END_MARKER}\n",
+        "sections": rules,
+        "caps": "\n\n".join(caps) + "\n" if caps else "",
+    }
+    return outputs, status
 
 
 def main() -> None:
@@ -433,6 +507,11 @@ def main() -> None:
         description="Load REVIEW.md rules from the default branch."
     )
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--sections-output",
+        type=Path,
+        help="where to write the rules alone, without the reviewer instructions",
+    )
     parser.add_argument(
         "--caps-output",
         type=Path,
@@ -445,9 +524,9 @@ def main() -> None:
     args = parser.parse_args()
 
     changed_paths = [json.loads(line) for line in sys.stdin if line.strip()]
-    rendered = ""
+    outputs: dict[str, str] = {}
     try:
-        rendered, status = load_from_sources(args.repo_dir, args.github, changed_paths)
+        outputs, status = load_from_sources(args.repo_dir, args.github, changed_paths)
     except SourceUnavailable as error:
         status = {
             "status": "unavailable",
@@ -455,13 +534,14 @@ def main() -> None:
             "skipped": [],
         }
 
-    for path, text in (
-        (args.output, rendered),
-        (args.caps_output, cap_lines(rendered)),
+    for path, name in (
+        (args.output, "briefing"),
+        (args.sections_output, "sections"),
+        (args.caps_output, "caps"),
     ):
         if path is None:
             continue
-        if text:
+        if text := outputs.get(name, ""):
             path.write_text(text, encoding="utf-8")
         else:
             path.unlink(missing_ok=True)
