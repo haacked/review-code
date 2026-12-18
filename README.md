@@ -489,6 +489,16 @@ See [Customization Guide](docs/custom-org-context.md) for details.
 
 Loads repo-specific workflows and requirements. Add your own in `context/orgs/{org-name}/repos/{repo-name}.md`.
 
+### Repository Review Rules (`REVIEW.md`)
+
+When the reviewed repository has a `REVIEW.md`, every reviewer follows it, the way Claude Code's [`/code-review`](https://code.claude.com/docs/en/code-review-customize) does. The rules are read from the `origin` remote's default branch as of the last fetch, never from the change under review, so a pull request that edits `REVIEW.md` is reviewed under the rules it is changing. When the review has no local checkout, or the checkout cannot supply the files, they are read from the default branch through the GitHub API.
+
+- **Root file:** a line holding only `@name.md` includes that file from the repository root. A line holding only `@.claude/skills/<folder>/SKILL.md` includes the skill's body without its frontmatter. Includes inside code fences, includes of paths in subdirectories, and includes in other files stay as plain text. At most 8 files are included, the root file and its includes stay under 150,000 bytes combined, and a skill file stays at or under 30,000 bytes. A file that would break a limit is skipped whole.
+- **Subdirectory files:** a `REVIEW.md` in any ancestor directory of a changed file applies to that file. Files in or below a directory named `test`, `tests`, `fixtures`, `examples`, `generated`, `vendor`, `node_modules`, or a similar name are skipped. `skills/review-code/scripts/helpers/review_md.py` has the full list. Subdirectory files stay under 150,000 bytes combined.
+- **Precedence:** the rules decide what to report, how severe a finding is, and how many findings to report. They can raise or lower a severity, exclude paths or kinds of issue, cap nits, and add checks. Each reviewer applies the rules to its own findings. A cap counts across the whole review, so the synthesis step applies it. The rules cannot change the finding format, the accuracy requirements, or the local test-run permission, and they cannot make the review post, submit, approve, or push anything.
+
+The review's **Not verified** section lists rules that could not be read and files that a limit skipped.
+
 ## Configuration
 
 ### Review Output Path

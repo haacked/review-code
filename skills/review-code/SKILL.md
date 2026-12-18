@@ -16,7 +16,7 @@ hooks:
           command: ~/.agents/skills/review-code/scripts/review-safety-hook.sh
 ---
 
-Run specialized code review agent(s) with comprehensive context on local changes or pull requests.
+Run specialized code review agent(s) with comprehensive context on local changes or pull requests. When the reviewed repository has a `REVIEW.md` on its default branch, the agent briefing carries its rules and every reviewer follows them.
 
 **Arguments:**
 
