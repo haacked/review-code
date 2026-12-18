@@ -728,6 +728,23 @@ make_partial_clone() {
     git clone --quiet --filter="$1" --no-checkout ${3:+--origin "$3"} "file://$remote" "$2"
 }
 
+# Add a commit to the PR from make_pr_remote_and_clone that adds big.txt, sized
+# so that the PR's diff has exactly $1 lines. Moves refs/pull/9/head and
+# PR_HEAD_OID to that commit. Call it before stub_diff_too_many_files, which
+# reads PR_HEAD_OID.
+grow_pr_diff_to_lines() {
+    local work="$BATS_TEST_TMPDIR/work" lines
+    lines=$(($(expected_pr_diff | wc -l)))
+    git -C "$work" checkout --quiet widget
+    # A new file's diff has six header lines and one line per line of the file.
+    seq 1 $(($1 - lines - 6)) > "$work/big.txt"
+    git -C "$work" add big.txt && git -C "$work" commit --quiet -m big
+    PR_HEAD_OID=$(git -C "$work" rev-parse HEAD)
+    git -C "$work" checkout --quiet main
+    git -C "$work" push --quiet --force "$BATS_TEST_TMPDIR/remote.git" "widget:refs/pull/9/head"
+    [ "$(($(expected_pr_diff | wc -l)))" -eq "$1" ]
+}
+
 # Map owner/repo to the clone at $1 in the fallback's repos.conf.
 map_repos_conf() {
     mkdir -p "$REVIEW_CODE_CONFIG_DIR" && printf 'owner/repo %s\n' "$1" > "$REVIEW_CODE_CONFIG_DIR/repos.conf"
@@ -876,6 +893,51 @@ advance_remote_main() {
 
     [ "$status" -eq 0 ]
     echo "$output" | jq -e --arg diff "$(expected_pr_diff)"$'\n' '.diff == $diff'
+}
+
+@test "pr-context.sh: the git fallback builds a diff of exactly 20,000 lines" {
+    make_pr_remote_and_clone
+    grow_pr_diff_to_lines 20000
+    stub_diff_too_many_files
+
+    assert_fallback_diff_matches_github "$BATS_TEST_TMPDIR/clone"
+}
+
+@test "pr-context.sh: the git fallback refuses a diff over 20,000 lines" {
+    make_pr_remote_and_clone
+    grow_pr_diff_to_lines 20001
+    stub_diff_too_many_files
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run_pr_context
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"its diff has 20001 lines, and GitHub refuses a PR diff over 20000 lines"* ]]
+    [ "$output" = "" ]
+}
+
+@test "pr-context.sh: the git fallback refuses a head commit that is not a 40-hex OID" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    export GH_STUB_HEAD_OID="not-an-oid"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run_pr_context
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"the PR metadata has no valid head and base commits"* ]]
+}
+
+@test "pr-context.sh: the git fallback refuses a base commit that is not a 40-hex OID" {
+    make_pr_remote_and_clone
+    stub_diff_too_many_files
+    export GH_STUB_BASE_OID="${PR_BASE_OID:0:39}"
+
+    cd "$BATS_TEST_TMPDIR/clone"
+    run_pr_context
+
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"the PR metadata has no valid head and base commits"* ]]
 }
 
 @test "pr-context.sh: the git fallback fails when the clone holds a different PR head" {

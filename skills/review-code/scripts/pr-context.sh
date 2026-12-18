@@ -143,6 +143,9 @@ fetch_pr_diff() {
 # GitHub refuses `gh pr diff` with HTTP 406 for a PR that changes more than
 # 300 files. Its message matches this extended regex.
 TOO_MANY_FILES_ERROR="HTTP 406: .*exceeded the maximum number of files"
+# GitHub also refuses `gh pr diff` for a diff over this many lines. The git
+# fallback refuses the same diffs, so both paths review the same PRs.
+MAX_PR_DIFF_LINES=20000
 
 # Succeeds when the repo at $1 has every commit named in the later arguments.
 # The check runs in the isolated repo, which has no remote. In a partial clone,
@@ -329,12 +332,17 @@ build_pr_diff_with_git() {
         current=""
     fi
 
-    local candidate diff
+    local candidate diff lines
     for candidate in "${mapped}" "${current}"; do
         [[ -n "${candidate}" ]] || continue
         fetch_pr_objects "${candidate}" "${pr_number}" "${head_oid}" "${base_oid}" "${base_ref}" || continue
         warning "${refused}. Building it with git in ${candidate}."
         if diff=$(git_pr_diff "${candidate}" "${base_oid}" "${head_oid}"); then
+            lines=$(grep -c '' <<< "${diff}")
+            if ((lines > MAX_PR_DIFF_LINES)); then
+                error "Cannot review #${pr_number}: its diff has ${lines} lines, and GitHub refuses a PR diff over ${MAX_PR_DIFF_LINES} lines"
+                return 1
+            fi
             printf '%s\n' "${diff}"
             return 0
         fi
