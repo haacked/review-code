@@ -6,7 +6,10 @@
 #   BENCHMARKS_DIR, REGISTRY - The fixture root and its registry.json. Set
 #                              EVAL_BENCHMARKS_DIR to read fixtures from
 #                              another root.
+#   CRAFTED_REVIEW_BRANCH    - The branch a crafted fixture's review repo puts
+#                              diff.patch on
 #   parse_benchmark_pr_url() - Split a GitHub PR URL into org, repo, and number
+#   build_crafted_repo()     - Build the repo a crafted fixture is reviewed in
 #   resolve_benchmark_dir()  - Resolve benchmark directory from ID
 #   read_benchmark_diff()    - Read diff content for a benchmark
 #   check_match()            - Generic finding/trap matching logic
@@ -17,6 +20,8 @@
 
 BENCHMARKS_DIR="${EVAL_BENCHMARKS_DIR:-${EVALS_DIR}/benchmarks}"
 REGISTRY="${BENCHMARKS_DIR}/registry.json"
+# The reviewer reads the branch name, so it says nothing about the fixture.
+CRAFTED_REVIEW_BRANCH="feature"
 
 # Split a GitHub PR URL into its lowercase org and repo and its number.
 # Callers declare pr_org, pr_repo, and pr_number local before calling.
@@ -28,6 +33,38 @@ parse_benchmark_pr_url() {
     pr_org=$(tr '[:upper:]' '[:lower:]' <<< "${BASH_REMATCH[1]}")
     pr_repo=$(tr '[:upper:]' '[:lower:]' <<< "${BASH_REMATCH[2]}")
     pr_number="${BASH_REMATCH[3]}"
+}
+
+# Build the repo a crafted fixture is reviewed in. Its main holds base.patch, or
+# one empty commit when the fixture has none. CRAFTED_REVIEW_BRANCH adds
+# diff.patch on top. Its origin is a local bare repo, so a reviewer that fetches
+# sees the same main. origin/HEAD names main, so the skill picks main as base.
+# Args: $1 = bench dir, $2 = work dir
+# Creates: $2/origin.git and $2/repo, left on CRAFTED_REVIEW_BRANCH
+# Returns: 1 when a patch does not apply
+build_crafted_repo() {
+    local bench_dir
+    bench_dir=$(cd "$1" && pwd) || return 1
+    local origin="$2/origin.git"
+    local repo="$2/repo"
+    # The host may have no git identity. Its global hooks and signing settings
+    # must not run against fixture commits.
+    local git=(git -c core.hooksPath=/dev/null -c commit.gpgsign=false
+        -c user.name=eval -c user.email=eval@localhost -C "${repo}")
+
+    git init --quiet --bare -b main "${origin}" || return 1
+    git init --quiet -b main "${repo}" || return 1
+    if [[ -f "${bench_dir}/base.patch" ]]; then
+        "${git[@]}" apply --index "${bench_dir}/base.patch" || return 1
+    fi
+    "${git[@]}" commit --quiet --allow-empty -m "Initial commit" || return 1
+    "${git[@]}" remote add origin "${origin}"
+    "${git[@]}" push --quiet origin main || return 1
+    "${git[@]}" remote set-head origin main || return 1
+
+    "${git[@]}" checkout --quiet -b "${CRAFTED_REVIEW_BRANCH}"
+    "${git[@]}" apply --index "${bench_dir}/diff.patch" || return 1
+    "${git[@]}" commit --quiet -m "Apply change" || return 1
 }
 
 # Resolve the benchmark directory from an ID.

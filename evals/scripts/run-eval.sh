@@ -16,20 +16,17 @@
 #                                    split on whitespace and added after
 #                                    `<target> --force` (e.g. "--fix" or
 #                                    "--reviewers correctness,testing").
-#                                    A crafted run with --fix requires
-#                                    EVAL_TARGET_REPO, because cleanup discards
-#                                    every working-tree change in that checkout.
 #
-# Crafted benchmarks: applies patch to a temporary branch, reviews via `claude -p`
+# Crafted benchmarks: builds a fresh repo whose main holds base.patch and whose
+# branch adds diff.patch, and reviews that branch via `claude -p`.
 # Real-world PR benchmarks: reviews via PR URL directly (no patch needed)
-# Results are saved to evals/results/. Each skill run keeps its review files,
-# session state, and PR worktrees under its own result directory, so a run never
-# reads or replaces the installed skill's reviews of the same PR.
+# Results are saved to evals/results/<run-id>/<benchmark-id>/. Each skill run
+# keeps its review files, session state, PR worktrees, and crafted review repo in
+# a new directory under $TMPDIR, so a run never reads or replaces the installed
+# skill's reviews of the same PR. The result directory's work-dir file names it.
+# The system's temp cleaner removes it, so copy anything worth keeping.
 #
 # Environment:
-#   EVAL_TARGET_REPO   Git checkout that crafted benchmark patches are applied in
-#                      (default: this repo). Set it to a separate clone or worktree
-#                      to keep benchmark branches out of the checkout you work in.
 #   EVAL_BUDGET_USD    Per-benchmark budget cap, overriding each benchmark's
 #                      metadata (default: no cap). A benchmark killed mid-review
 #                      by a cap produces an unscoreable partial result, so caps
@@ -44,7 +41,6 @@ shopt -u patsub_replacement 2> /dev/null || true
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EVALS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${EVALS_DIR}/.." && pwd)"
-TARGET_REPO="${EVAL_TARGET_REPO:-${REPO_ROOT}}"
 RESULTS_DIR="${EVALS_DIR}/results"
 REVIEW_ARGS=""
 BASELINE_PROMPT="${EVALS_DIR}/prompts/baseline.md"
@@ -158,7 +154,7 @@ run_baseline_benchmark() {
 }
 
 # Run a single benchmark and save the review output.
-# Dispatches between crafted (apply patch to temp branch) and real-world PR
+# Dispatches between crafted (review a branch in a fresh repo) and real-world PR
 # (review via PR URL) modes based on whether the metadata has a source field.
 # Args: $1 = benchmark ID, $2 = run ID, $3 = approach (skill or baseline)
 run_benchmark() {
@@ -182,12 +178,22 @@ run_benchmark() {
         return
     fi
 
+    # The crafted repo is the reviewer's working directory, and agent prompts
+    # name files in the session directory. Under this checkout, a reviewer could
+    # read every answer key in a parent directory. Claude Code would also load
+    # this repo's CLAUDE.md into the reviewer's context. A random name outside
+    # the checkout tells the reviewer nothing about the benchmark.
+    local tmp_root="${TMPDIR:-/tmp}"
+    local work_dir
+    work_dir=$(mktemp -d "${tmp_root%/}/review-eval.XXXXXX")
+    echo "${work_dir}" > "${result_dir}/work-dir"
+
     # With the installed skill's roots, a benchmark of a PR the user has already
     # reviewed finds the user's pr-<N>.md. The skill then asks whether to
     # overwrite or append to it. Overwriting deletes the user's review, and
     # appending turns the benchmark into a re-review of that file. Separate
     # roots per benchmark also keep concurrent runs out of each other's sessions.
-    local state_dir="${result_dir}/state"
+    local state_dir="${work_dir}/state"
     mkdir -p "${state_dir}/reviews" "${state_dir}/sessions" "${state_dir}/worktrees"
     export REVIEW_CODE_REVIEW_DIR="${state_dir}/reviews"
     export CLAUDE_SESSION_DIR="${state_dir}/sessions"
@@ -200,7 +206,7 @@ run_benchmark() {
     if [[ -n "${source_url}" ]]; then
         run_pr_benchmark "${id}" "${bench_dir}" "${result_dir}" "${source_url}" "${budget}"
     else
-        run_crafted_benchmark "${id}" "${bench_dir}" "${result_dir}" "${budget}"
+        run_crafted_benchmark "${id}" "${bench_dir}" "${result_dir}" "${work_dir}" "${budget}"
     fi
 }
 
@@ -302,123 +308,37 @@ run_pr_benchmark() {
     echo "  Done with ${id}"
 }
 
-# Run a crafted benchmark by applying patch to a temporary branch
-# Args: $1 = benchmark ID, $2 = bench dir, $3 = result dir, $4 = budget
+# Run a crafted benchmark in a fresh repo built by build_crafted_repo. The repo
+# holds only the fixture's code. The base code is on main, so the reviewer
+# treats it as already shipped.
+# Args: $1 = benchmark ID, $2 = bench dir, $3 = result dir, $4 = work dir,
+#       $5 = budget
 run_crafted_benchmark() {
     local id="$1"
     local bench_dir="$2"
     local result_dir="$3"
-    local budget="${4:-}"
+    local work_dir="$4"
+    local budget="${5:-}"
 
-    local patch="${bench_dir}/diff.patch"
-    if [[ ! -f "${patch}" ]]; then
-        echo "Error: patch not found at ${patch}" >&2
+    echo "  Building the review repo for ${id} in ${work_dir}…"
+    if ! build_crafted_repo "${bench_dir}" "${work_dir}"; then
+        echo "  Error: base.patch and diff.patch for ${id} do not build a review repo" >&2
         return 1
     fi
 
-    local fixes="false"
-    [[ " ${REVIEW_ARGS} " == *" --fix "* ]] && fixes="true"
-    if [[ "${fixes}" == "true" && "${TARGET_REPO}" == "${REPO_ROOT}" ]]; then
-        echo "Error: a crafted --fix run discards working-tree changes in its target checkout; set EVAL_TARGET_REPO to a separate clone" >&2
-        return 1
-    fi
+    echo "  Running review on ${CRAFTED_REVIEW_BRANCH} (${id})…"
 
-    # Fail fast if working tree is dirty — patching on a dirty tree risks losing work
-    if [[ -n "$(git -C "${TARGET_REPO}" status --porcelain 2> /dev/null)" ]]; then
-        echo "Error: working tree is dirty; commit or stash changes before running crafted benchmarks" >&2
-        return 1
-    fi
-
-    # The reviewing agent is handed the branch name (skill_prompt puts it in the
-    # prompt) and reads the commit messages, so neither may carry the benchmark
-    # id: names like shadow-diff-duplication or unsafe-api tell it what to look
-    # for before it sees any code. Hash the id instead, which keeps the branch
-    # unique per benchmark for cleanup and for concurrent runs.
-    local bench_tag
-    bench_tag=$(printf '%s' "${id}" | git -C "${TARGET_REPO}" hash-object --stdin | cut -c1-12)
-    local tmp_branch="eval-tmp-${bench_tag}"
-    local original_ref
-    original_ref=$(git -C "${TARGET_REPO}" branch --show-current 2> /dev/null)
-    # Detached HEAD: restore by commit SHA instead of branch name
-    [[ -n "${original_ref}" ]] || original_ref=$(git -C "${TARGET_REPO}" rev-parse HEAD)
-
-    # Restore the original checkout and delete the temp branch. Called explicitly
-    # at every exit path; a RETURN trap is unreliable here (bash fires it after
-    # the function's locals are out of scope, aborting under set -u).
-    cleanup_crafted_benchmark() {
-        # A --fix review edits the benchmark branch's working tree, and a dirty
-        # tree would block the checkout below. EVAL_TARGET_REPO is a separate
-        # clone on a --fix run, so its changes belong to this run.
-        if [[ "${fixes}" == "true" ]] \
-            && [[ "$(git -C "${TARGET_REPO}" branch --show-current 2> /dev/null)" == "${tmp_branch}" ]]; then
-            git -C "${TARGET_REPO}" reset --hard --quiet 2> /dev/null || true
-            git -C "${TARGET_REPO}" clean -fd --quiet 2> /dev/null || true
-        fi
-        git -C "${TARGET_REPO}" checkout "${original_ref}" --quiet 2> /dev/null || true
-        git -C "${TARGET_REPO}" branch -D "${tmp_branch}" --quiet 2> /dev/null || true
-    }
-
-    echo "  Applying patch for ${id} to ${tmp_branch}…"
-
-    # Create a temporary branch from HEAD, apply the patch, and commit
-    git -C "${TARGET_REPO}" checkout -b "${tmp_branch}" --quiet 2> /dev/null || {
-        # Branch may already exist from a previous failed run; clean it up
-        git -C "${TARGET_REPO}" branch -D "${tmp_branch}" --quiet 2> /dev/null || true
-        git -C "${TARGET_REPO}" checkout -b "${tmp_branch}" --quiet
-    }
-
-    # Apply base.patch first if it exists (creates files needed by diff.patch)
-    local base_patch="${bench_dir}/base.patch"
-    if [[ -f "${base_patch}" ]]; then
-        echo "  Applying base patch…"
-        if ! git -C "${TARGET_REPO}" apply "${base_patch}"; then
-            echo "  Error: failed to apply base patch for ${id}" >&2
-            cleanup_crafted_benchmark
-            return 1
-        fi
-        git -C "${TARGET_REPO}" add -A
-        git -C "${TARGET_REPO}" commit -m "eval: base state ${bench_tag}" --quiet --no-gpg-sign
-    fi
-
-    if ! git -C "${TARGET_REPO}" apply --check "${patch}" 2> /dev/null; then
-        echo "  Warning: patch does not apply cleanly, attempting forced apply" >&2
-        if ! git -C "${TARGET_REPO}" apply "${patch}" --allow-empty 2> /dev/null; then
-            echo "  Error: failed to apply patch for ${id}" >&2
-            cleanup_crafted_benchmark
-            return 1
-        fi
-    else
-        git -C "${TARGET_REPO}" apply "${patch}"
-    fi
-
-    git -C "${TARGET_REPO}" add -A
-    git -C "${TARGET_REPO}" commit -m "eval: apply patch ${bench_tag}" --quiet --no-gpg-sign
-
-    echo "  Running review on ${tmp_branch} (${id})…"
-
-    # Determine the org/repo for locating the review output. Plain string
-    # slicing instead of sed: BSD sed rejects the lazy quantifier a trailing
-    # optional .git group would need.
-    local origin_url org repo
-    origin_url=$(git -C "${TARGET_REPO}" remote get-url origin 2> /dev/null || echo "")
-    origin_url="${origin_url%.git}"
-    repo="${origin_url##*/}"
-    org="${origin_url%/*}"
-    org="${org##*[:/]}"
-    [[ -n "${org}" ]] || org="unknown"
-    [[ -n "${repo}" ]] || repo="unknown"
-
-    # Run the review via claude -p from inside the target repo, so the skill's
-    # git commands operate on the checkout that has the benchmark branch.
     # Unset CLAUDECODE to allow running inside an existing Claude Code session.
+    # gh cannot look up an open PR for a repo whose origin is a local path. The
+    # skill then marks the base degraded. With a degraded base, --fix applies no
+    # fixes.
     echo "  Budget: ${budget:+\$}${budget:-none}"
     local budget_args=()
     [[ -z "${budget}" ]] || budget_args=(--max-budget-usd "${budget}")
-    touch "${result_dir}/.start"
     local claude_exit=0
     (
-        cd "${TARGET_REPO}" \
-            && env -u CLAUDECODE claude -p "$(skill_prompt "${tmp_branch} --force${REVIEW_ARGS:+ ${REVIEW_ARGS}}")" \
+        cd "${work_dir}/repo" \
+            && env -u CLAUDECODE REVIEW_CODE_SKIP_PR_LOOKUP=1 claude -p "$(skill_prompt "${CRAFTED_REVIEW_BRANCH} --force${REVIEW_ARGS:+ ${REVIEW_ARGS}}")" \
                 --dangerously-skip-permissions \
                 "${budget_args[@]}"
     ) > "${result_dir}/claude-output.txt" 2>&1 || claude_exit=$?
@@ -427,39 +347,21 @@ run_crafted_benchmark() {
         echo "  Warning: claude exited with code ${claude_exit}" >&2
     fi
 
-    # Locate the review file and copy it to results. Branch reviews are saved
-    # as <branch>.md; older skill versions used branch-<branch>.md. As a last
-    # resort take the newest review in the repo's directory written since this
-    # benchmark started (the skill may have reviewed an equivalent range and
-    # saved under a range-based name). Only the top level holds reviews: each
-    # review's <name>.md.artifacts directory below it holds agent notes.
-    local review_file=""
-    local candidate
-    for candidate in \
-        "${REVIEW_CODE_REVIEW_DIR}/${org}/${repo}/${tmp_branch}.md" \
-        "${REVIEW_CODE_REVIEW_DIR}/${org}/${repo}/branch-${tmp_branch}.md"; do
-        if [[ -f "${candidate}" ]]; then
-            review_file="${candidate}"
-            break
-        fi
-    done
-    if [[ -z "${review_file}" ]]; then
-        review_file=$(find "${REVIEW_CODE_REVIEW_DIR}" -name "*${tmp_branch}*" -type f 2> /dev/null | head -1)
-    fi
-    if [[ -z "${review_file}" ]]; then
-        review_file=$(find "${REVIEW_CODE_REVIEW_DIR}/${org}/${repo}" -maxdepth 1 -name '*.md' -type f \
-            -newer "${result_dir}/.start" 2> /dev/null | head -1)
-        [[ -z "${review_file}" ]] || echo "  Note: matched review by timestamp: ${review_file}" >&2
-    fi
+    # Only this run writes to the review directory, so its one review is this
+    # run's. The skill files the review under unknown/unknown because origin is a
+    # local path. It may also name the review after a range instead of the
+    # branch. Reviews sit at <org>/<repo>/<name>.md. Agent notes sit one level
+    # deeper, in <name>.md.artifacts.
+    local review_file
+    review_file=$(find "${REVIEW_CODE_REVIEW_DIR}" -mindepth 3 -maxdepth 3 -name '*.md' -type f -print -quit 2> /dev/null)
 
     if [[ -n "${review_file}" ]]; then
         cp "${review_file}" "${result_dir}/review.md"
         echo "  Review saved to ${result_dir}/review.md"
     else
-        echo "  Warning: no review output found for ${id} (${tmp_branch})" >&2
+        echo "  Warning: no review output found for ${id}" >&2
     fi
 
-    cleanup_crafted_benchmark
     echo "  Done with ${id}"
 }
 

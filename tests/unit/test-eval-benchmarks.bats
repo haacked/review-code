@@ -201,20 +201,21 @@ setup() {
     [ -z "$problems" ]
 }
 
-@test "eval benchmarks: the reviewing agent is never told the benchmark id" {
-    # run_crafted_benchmark hands the temp branch name to the review prompt and
-    # commits on that branch, and the skill reads both the branch name and the
-    # commit messages. An id like shadow-diff-duplication or unsafe-api would
-    # tell the reviewer what to look for before it reads any code.
-    local script="$PROJECT_ROOT/evals/scripts/run-eval.sh"
+@test "eval benchmarks: every crafted fixture builds its review repo" {
+    # A run reviews each crafted fixture in a repo whose main holds base.patch
+    # and whose branch adds diff.patch. A diff that no longer applies on its base
+    # otherwise surfaces only after an eval run starts.
+    EVALS_DIR="$PROJECT_ROOT/evals"
+    source "$PROJECT_ROOT/evals/scripts/helpers/eval-helpers.sh"
+    local work
+    work=$(mktemp -d)
     local problems=""
-
-    grep -qE 'tmp_branch="eval-tmp-\$\{bench_tag\}"' "$script" ||
-        problems+="temp branch name is not derived from the hashed bench_tag"$'\n'
-
-    local leaky
-    leaky=$(grep -nE 'commit -m "eval:[^"]*\$\{id\}' "$script" || true)
-    [[ -z "$leaky" ]] || problems+="eval commit message carries the id: $leaky"$'\n'
+    while read -r bench; do
+        [[ "$bench" == crafted/* ]] || continue
+        build_crafted_repo "$BENCHMARKS_DIR/$bench" "$work/${bench#crafted/}" > /dev/null 2>&1 ||
+            problems+="$bench: base.patch and diff.patch do not build a review repo"$'\n'
+    done <<< "$BENCH_PATHS"
+    rm -rf "$work"
 
     [[ -z "$problems" ]] || echo "$problems" >&2
     [ -z "$problems" ]
