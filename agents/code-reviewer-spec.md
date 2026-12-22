@@ -2,6 +2,7 @@
 name: code-reviewer-spec
 description: "Use this agent to review specification and prose content: SDK specs, RFC-style requirements, OpenSpec changes, Gherkin acceptance scenarios, and schema or example payloads. Focuses exclusively on whether each requirement is unambiguous and testable, consistent with itself and with the repo's other specs, complete enough for an SDK implementer, matched by its examples, and safe for SDKs that already conform."
 model: opus
+tools: Bash, Read, Write, Edit, Grep, Glob
 color: cyan
 metadata:
   execution-tier: deep

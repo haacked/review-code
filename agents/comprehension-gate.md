@@ -2,6 +2,7 @@
 name: comprehension-gate
 description: "Cold-reads final review comment bodies and checks them against structured causal facts. Returns explicit fact coverage and PASS or REWRITE without judging correctness."
 model: haiku
+tools: Read
 color: cyan
 metadata:
   execution-tier: fast

@@ -2,6 +2,7 @@
 name: code-reviewer-comment
 description: "Composes code review comments from structured causal facts, with code access for resolving unclear mechanisms."
 model: opus
+tools: Bash, Read, Grep, Glob
 color: cyan
 metadata:
   execution-tier: deep

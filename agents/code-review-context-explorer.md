@@ -2,6 +2,7 @@
 name: code-review-context-explorer
 description: Gathers architectural and pattern context before code review by exploring the codebase beyond the diff
 model: sonnet
+tools: Bash, Read, Write, Edit, Grep, Glob
 metadata:
   execution-tier: balanced
 ---
