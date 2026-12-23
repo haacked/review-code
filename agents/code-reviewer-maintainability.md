@@ -2,6 +2,7 @@
 name: code-reviewer-maintainability
 description: "Use this agent for design and maintainability review of code changes. Focuses exclusively on necessity, proportionality, established patterns, code reuse, readability, naming, and long-term code health. Examples: Before adding new dependencies or abstractions, when implementing new features, before refactoring, when reviewing complex logic. Use this to question premises and suggest simpler approaches."
 model: opus
+tools: Bash, Read, Write, Edit, Grep, Glob
 color: green
 metadata:
   execution-tier: deep
