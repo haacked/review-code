@@ -18,7 +18,7 @@ PATH_RULES = (
     ),
     (
         "code",
-        r"(^|/)(SKILL|CLAUDE|AGENTS?|GEMINI)(\.[^/]+)?\.md$",
+        r"(^|/)(SKILL|CLAUDE|AGENTS?|GEMINI|REVIEW)(\.[^/]+)?\.md$",
         "agent instruction file",
     ),
     ("code", r"(^|/)values\.schema\.json$", "Helm chart values schema"),
