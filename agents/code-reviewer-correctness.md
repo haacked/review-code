@@ -281,7 +281,40 @@ Deleting or changing stored data that the request excludes is the exception. Rep
 
 Location: `cache_service.py:45` | Confidence: 85%
 
-### 8. Utility Adoption (Important)
+### 8. Failure Behavior (Critical)
+
+**Ask what the changed code does when something it depends on fails or repeats.**
+
+The diff shows the path where every call succeeds once on typical data. Production runs the other paths too. Check only code the diff adds or changes. Report a finding only when you can name the call that fails and what happens next.
+
+**A dependency that is slow, down, or returns garbage:**
+- A new network, cache, or database call with no timeout, or with a timeout longer than its caller's deadline. Before you flag it, check the shared client wrapper and the connection settings (such as `statement_timeout`) for a default timeout.
+- A fallback chain, such as cache then object store then database, where each slow layer adds its full wait before the next one starts
+- A response parsed with no handling for a malformed body, an empty body, or an unexpected status
+
+**Retries and repeated work:**
+- A retry, task requeue, or consumer redelivery that repeats a side effect the receiver cannot deduplicate, such as an email, a webhook, a charge, a notification, or a write that is not idempotent
+- Retries with no cap or backoff on a hot path, so one failing dependency multiplies the load on itself
+- A job scheduler that resets stalled jobs with no retry limit
+
+**Errors that become ordinary-looking values:**
+- A caught error that returns an empty list, zero, `False`, or a default config, which callers then treat as real data: a flag evaluates as disabled, a count reads as zero, or a cache entry is deleted
+
+**New code and old data during a deploy:**
+- New code that reads a column, table, or field before the migration that adds it has run. First find how the project orders migrations and deploys. Flag it only when the reader can start before the migration finishes, such as a service that deploys separately from the migration.
+- A new consumer that cannot parse messages or cache entries already written in the old format
+
+Section 6 covers a handler that reads a temporary failure as a permanent answer. The performance reviewer covers unbounded loads and work that grows with data size.
+
+**Example finding:**
+
+```text
+`blocking`: When a webhook receiver accepts the request but answers after the 10s timeout, the customer gets the same alert again. `deliver_webhook` at `tasks.py:58` retries on `Timeout` up to 5 times and sends no stable delivery ID. Send the task's ID in an `Idempotency-Key` header so the receiver can drop the repeat.
+```
+
+Location: `tasks.py:58` | Confidence: 85%
+
+### 9. Utility Adoption (Important)
 
 **When helpers exist, verify they're actually used.**
 
