@@ -6,41 +6,26 @@ setup() {
     export PROJECT_ROOT
 }
 
-# Prints the tools an agent declares, one per line.
 declared_tools() {
-    awk '/^---$/ { fence++; next } fence == 1 && sub(/^tools: */, "")' "$1" | tr ',' '\n' | tr -d ' '
+    awk '/^---$/ { fence++; next } fence == 1 && sub(/^tools: */, "")' "$1" | tr -d ' '
 }
 
-assert_tools() {
-    local agent="$1" expected="$2" actual
-    actual=$(declared_tools "$PROJECT_ROOT/agents/$agent.md" | paste -sd, -)
-    if [ "$actual" != "$expected" ]; then
-        echo "$agent: expected '$expected', got '$actual'"
-        return 1
-    fi
-}
-
-@test "agent tools: every agent declares a tool list" {
-    # An agent without one inherits every tool, plus the skill and agent listings.
+@test "agent tools: every agent declares only the tools its output contract needs" {
+    local file agent expected actual
     for file in "$PROJECT_ROOT"/agents/*.md; do
-        if [ -z "$(declared_tools "$file")" ]; then
-            echo "$file declares no tools"
+        agent=$(basename "$file" .md)
+        case "$agent" in
+            comprehension-gate) expected="Read" ;;
+            # These two answer in their final message.
+            code-reviewer-comment | finding-validator) expected="Bash,Read,Grep,Glob" ;;
+            # The rest write a report or summary file. Without Write, the whole
+            # report comes back through the orchestrator.
+            *) expected="Bash,Read,Write,Edit,Grep,Glob" ;;
+        esac
+        actual=$(declared_tools "$file")
+        if [ "$actual" != "$expected" ]; then
+            echo "$agent: expected '$expected', got '$actual'"
             return 1
         fi
     done
-}
-
-@test "agent tools: agents that write a report or summary file can write and correct it" {
-    for file in "$PROJECT_ROOT"/agents/code-reviewer-*.md; do
-        agent=$(basename "$file" .md)
-        [ "$agent" = "code-reviewer-comment" ] && continue
-        assert_tools "$agent" "Bash,Read,Write,Edit,Grep,Glob"
-    done
-    assert_tools code-review-context-explorer "Bash,Read,Write,Edit,Grep,Glob"
-}
-
-@test "agent tools: agents that answer in their final message get no file-writing tools" {
-    assert_tools code-reviewer-comment "Bash,Read,Grep,Glob"
-    assert_tools finding-validator "Bash,Read,Grep,Glob"
-    assert_tools comprehension-gate "Read"
 }
