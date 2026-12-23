@@ -11,5 +11,7 @@
   "budget_usd": 8,
   "expected_finding_count": 4,
   "false_positive_trap_count": 1,
+  "source_sha": "6e620e37f9d753598ff2b4e34647011ebac137e3",
+  "base_sha": "2405e829a409ab073385f472819053eb4d38474a",
   "frozen_diff": true
 }
