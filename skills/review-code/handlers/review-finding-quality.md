@@ -52,7 +52,7 @@ Enumerate the surviving findings in stable review order. Assign every finding a 
   "proposed_fix": "fix text or null",
   "facts": {
     "problem": "the opening domain-level summary of what breaks",
-    "trigger": "a specific request, state, or example, or null",
+    "trigger": "the condition the code checks, as a specific request or state, or null",
     "mechanism": ["causal step one", "causal step two"],
     "result": "the detailed terminal wrong value or behavior",
     "requested_change": "the concrete code change requested",
@@ -68,7 +68,7 @@ Set `validator_confirmed` to `true` only on a `blocking` finding that `finding-v
 
 Set `comment_style` from the session (`concise` by default, or `detailed`) on every finding and preserve it through preflight, composition, lint repair, gate repair, and the final gate. Style changes public wording only; it never reduces the internal analysis.
 
-The facts are the source of truth. Replace internal labels such as "collector misses it" or "the group remains pending" with what happens to the request, property, value, or caller. Order `mechanism` by execution. Blocking and suggestion findings require `problem`, at least one mechanism step, `result`, and `requested_change`. Blocking findings also require `regression_case`, or `regression_rationale` when coverage does not apply. Questions and nits may leave inapplicable facts null, but `requested_change` must contain the question or small change.
+The facts are the source of truth. Replace internal labels such as "collector misses it" or "the group remains pending" with what happens to the request, property, value, or caller. State `trigger` as the condition the code checks: "when the saved repository isn't in the cache", not "when a request names a repository outside the installation". Order `mechanism` by execution. Blocking and suggestion findings require `problem`, at least one mechanism step, `result`, and `requested_change`. Blocking findings also require `regression_case`, or `regression_rationale` when coverage does not apply. Questions and nits may leave inapplicable facts null, but `requested_change` must contain the question or small change.
 
 `description` must be a non-empty reviewer body prefixed with its `severity`: `` `blocking`: ``, `` `suggestion`: ``, `` `question`: ``, or `` `nit`: ``. The contract restores missing prefixes and rejects conflicting ones during composition and publication. The contract script never generates public prose from facts. Keep complete evidence, citations, and the concrete code fix in the internal facts and `proposed_fix`. Preserve the accuracy of included identifiers, values, citations, and code; do not require every internal token or code block in the public body. `description` is the complete public comment; never append `proposed_fix` automatically.
 
