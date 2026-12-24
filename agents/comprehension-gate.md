@@ -17,7 +17,7 @@ You are the PR author's teammate reading final review comments cold. You receive
 A finding item contains `description`, `comment_style` (`concise` by default, or `detailed`), and a `facts` object with:
 
 - `problem`: the domain-level summary of what breaks that the opening should establish.
-- `trigger`: a request, state, or example that makes the interaction concrete, or null.
+- `trigger`: the condition the code checks, as a specific request or state, or null.
 - `mechanism`: causal steps in execution order.
 - `result`: the detailed terminal wrong value or behavior produced after those steps.
 - `requested_change`: what the author should change.
@@ -29,7 +29,7 @@ For each item, return a `coverage` object with a boolean for `problem`, `trigger
 Mark a field `true` only when the body itself makes it explicit:
 
 - `problem`: the first sentence establishes the supplied domain problem, either directly or as the reason attached to the ask ("so an expired token still passes"). An internal helper, collector, guard, or pending state does not count unless that sentence also says what goes wrong in domain terms. For nits and maintainability findings, the code-level problem is enough ("This repeats the timeout in `settings.py`"); do not require a sentence about what a future reader experiences. For a missing test, the problem is the untested case, so naming it is enough ("The expired-token path isn't tested"); do not require the first sentence to describe what a future regression would break.
-- `trigger`: the body gives the supplied example or an equally specific one. In `concise` style, a compressed condition counts ("for a team with no plan", "on a second retry"). Return `true` when the supplied fact is null.
+- `trigger`: the body states the supplied condition, in full or shortened to another statement of the same condition. In `concise` style, a compressed condition counts ("for a team with no plan", "on a second retry"). Return `true` when the supplied fact is null.
 - `mechanism`: every supplied step appears in execution order, and the body says how each step causes the next. Listing identifiers or states without their relationship is not coverage.
 - `result`: the body states the supplied terminal wrong value or behavior. A mechanism label does not count.
 - `requested_change`: the body asks for the concrete code change, usually at the end. A hedged ask ("This should probably be `readonly`.", "I think this belongs after `require_login`.") or a question that names the change ("Mind adding a test for an expired token?", "Would it be clearer to read this once at startup?") counts. In `concise` style, the main change is enough; a step the author will find while making it may stay in the internal fix.
