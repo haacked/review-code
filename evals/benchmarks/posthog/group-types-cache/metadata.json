@@ -10,5 +10,7 @@
   "difficulty": "medium",
   "expected_finding_count": 3,
   "false_positive_trap_count": 1,
+  "source_sha": "78d1230ae3737cd27a8ab00265bb828fcafac687",
+  "base_sha": "2aa79ef9b60081ec282434c1a9efab2094f36cf7",
   "frozen_diff": true
 }

@@ -18,5 +18,6 @@
   "difficulty": "hard",
   "expected_finding_count": 3,
   "false_positive_trap_count": 0,
+  "base_sha": "29c62205d2497e2d636c7d95b7e8224411ee8082",
   "frozen_diff": true
 }

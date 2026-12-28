@@ -19,7 +19,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EVALS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${EVALS_DIR}/.." && pwd)"
-REGISTRY="${EVALS_DIR}/benchmarks/registry.json"
 RESULTS_DIR="${EVALS_DIR}/results"
 HISTORY_FILE="${EVALS_DIR}/history/scores.jsonl"
 PARSE_FINDINGS="${REPO_ROOT}/skills/review-code/scripts/parse-review-findings.sh"

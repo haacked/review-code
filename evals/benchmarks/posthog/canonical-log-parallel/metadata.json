@@ -11,5 +11,6 @@
   "expected_finding_count": 3,
   "false_positive_trap_count": 1,
   "source_sha": "40f667424a3abc5691e5addeb874c4c0c33e93bf",
+  "base_sha": "33a302393b34d25093f6be2a17c234f42f993fbf",
   "frozen_diff": true
 }

@@ -1,19 +1,37 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2154  # EVALS_DIR and REGISTRY are set by the sourcing script (see header)
+# shellcheck disable=SC2154  # EVALS_DIR is set by the sourcing script (see header)
 # eval-helpers.sh - Shared helper functions for eval scripts
 #
 # Provides:
+#   BENCHMARKS_DIR, REGISTRY - The fixture root and its registry.json. Set
+#                              EVAL_BENCHMARKS_DIR to read fixtures from
+#                              another root.
+#   parse_benchmark_pr_url() - Split a GitHub PR URL into org, repo, and number
 #   resolve_benchmark_dir()  - Resolve benchmark directory from ID
 #   read_benchmark_diff()    - Read diff content for a benchmark
 #   check_match()            - Generic finding/trap matching logic
 #   check_finding_match()    - Check if a parsed finding matches an expected finding
 #   check_trap_match()       - Check if a parsed finding triggers a false-positive trap
 #
-# Requires EVALS_DIR and REGISTRY to be set by the sourcing script.
+# Requires EVALS_DIR to be set by the sourcing script.
+
+BENCHMARKS_DIR="${EVAL_BENCHMARKS_DIR:-${EVALS_DIR}/benchmarks}"
+REGISTRY="${BENCHMARKS_DIR}/registry.json"
+
+# Split a GitHub PR URL into its lowercase org and repo and its number.
+# Callers declare pr_org, pr_repo, and pr_number local before calling.
+# Args: $1 = PR URL
+# Sets: pr_org, pr_repo, pr_number
+# Returns: 1 when $1 is not a GitHub PR URL
+parse_benchmark_pr_url() {
+    [[ "$1" =~ github\.com/([^/]+)/([^/]+)/pull/([0-9]+) ]] || return 1
+    pr_org=$(tr '[:upper:]' '[:lower:]' <<< "${BASH_REMATCH[1]}")
+    pr_repo=$(tr '[:upper:]' '[:lower:]' <<< "${BASH_REMATCH[2]}")
+    pr_number="${BASH_REMATCH[3]}"
+}
 
 # Resolve the benchmark directory from an ID.
 # Args: $1 = benchmark ID
-# Requires: EVALS_DIR, REGISTRY
 resolve_benchmark_dir() {
     local id="$1"
     local category
@@ -22,7 +40,7 @@ resolve_benchmark_dir() {
         echo "Error: benchmark '${id}' not found in registry" >&2
         return 1
     fi
-    echo "${EVALS_DIR}/benchmarks/${category}/${id}"
+    echo "${BENCHMARKS_DIR}/${category}/${id}"
 }
 
 # Read the diff content for a benchmark.
@@ -41,12 +59,9 @@ read_benchmark_diff() {
     # For PR benchmarks without a frozen diff, fetch from GitHub
     local source_url
     source_url=$(jq -r '.source_url // empty' "${bench_dir}/metadata.json" 2> /dev/null)
-    if [[ -n "${source_url}" ]]; then
-        local org repo pr_number
-        org=$(echo "${source_url}" | sed -E 's#.*/([^/]+)/([^/]+)/pull/([0-9]+)#\1#')
-        repo=$(echo "${source_url}" | sed -E 's#.*/([^/]+)/([^/]+)/pull/([0-9]+)#\2#')
-        pr_number=$(echo "${source_url}" | sed -E 's#.*/([^/]+)/([^/]+)/pull/([0-9]+)#\3#')
-        gh pr diff "${pr_number}" --repo "${org}/${repo}" 2> /dev/null
+    local pr_org pr_repo pr_number
+    if parse_benchmark_pr_url "${source_url}"; then
+        gh pr diff "${pr_number}" --repo "${pr_org}/${pr_repo}" 2> /dev/null
         return
     fi
 

@@ -105,6 +105,23 @@ run_pr_benchmark_eval() {
     jq -e '.review_args == ""' "$PROJECT_ROOT/evals/results/$RUN_ID/manifest.json"
 }
 
+@test "run-eval: a frozen PR fixture without source_sha is refused before any review runs" {
+    local source="$PROJECT_ROOT/evals/benchmarks/posthog/hogql-group-prefilter-joined-where"
+    local root="$TEST_TMP/benchmarks"
+    mkdir -p "$root/posthog/unpinned"
+    cp "$source/diff.patch" "$source/answer-key.json" "$root/posthog/unpinned/"
+    jq '.id = "unpinned" | del(.source_sha)' "$source/metadata.json" > "$root/posthog/unpinned/metadata.json"
+    jq -n '{version: 1, benchmarks: [{id: "unpinned", category: "posthog"}]}' > "$root/registry.json"
+    export EVAL_BENCHMARKS_DIR="$root"
+
+    run "$PROJECT_ROOT/evals/scripts/run-eval.sh" --benchmark unpinned --approach skill
+    RUN_ID=$(sed -n 's/^Starting eval run: \([^ ]*\).*/\1/p' <<< "$output")
+
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"frozen_diff is true but metadata.json has no source_sha"* ]]
+    [ ! -f "$STUB_ARGS_LOG" ]
+}
+
 make_crafted_target() {
     local target="$TEST_TMP/target"
     git init -q -b main "$target"

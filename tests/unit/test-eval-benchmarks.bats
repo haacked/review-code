@@ -163,6 +163,28 @@ setup() {
     [ -z "$problems" ]
 }
 
+@test "eval benchmarks: every PR fixture pins a full source_sha and base_sha" {
+    # run-eval.sh refuses a frozen fixture without source_sha when a run starts.
+    # This check reports the missing pin before anyone pays for a run. base_sha
+    # is the other end of the frozen diff. It lets /code-review review the same
+    # range. verify-fixture-pins.sh checks that the pair matches diff.patch.
+    local problems=""
+    while read -r bench; do
+        local meta="$BENCHMARKS_DIR/$bench/metadata.json"
+        [[ -f "$meta" ]] || continue
+        jq -e 'has("source_url")' "$meta" > /dev/null || continue
+
+        local field
+        for field in source_sha base_sha; do
+            jq -e --arg f "$field" '.[$f] // "" | test("^[0-9a-f]{40}$")' "$meta" > /dev/null ||
+                problems+="$bench: $field is missing or not a full commit sha"$'\n'
+        done
+    done <<< "$BENCH_PATHS"
+
+    [[ -z "$problems" ]] || echo "$problems" >&2
+    [ -z "$problems" ]
+}
+
 @test "eval benchmarks: no benchmark directory is missing from the registry" {
     local problems=""
     local registered
