@@ -11,14 +11,19 @@ Otherwise, let `$engine` be `adversary.engine` (`"copilot"` or `"codex"`) and co
 **Dispatch the meta-review:**
 
 ```bash
+rules_args=()
+if [[ -f "<artifacts_dir>/review-md-sections.md" ]]; then
+  rules_args=(--rawfile rules "<artifacts_dir>/review-md-sections.md")
+fi
 jq -n \
   --argjson findings '<findings JSON array>' \
   --rawfile diff "<diff_path>" \
+  "${rules_args[@]}" \
   --argjson timeout_seconds 300 \
   '$ARGS.named' | ~/.agents/skills/review-code/scripts/$engine-meta-review.sh
 ```
 
-`--rawfile` reads the diff straight off disk, so its bytes never pass through this conversation. `<findings JSON array>` is the JSON array of surviving findings, and `$engine` selects `copilot-meta-review.sh` or `codex-meta-review.sh`.
+`--rawfile` reads the diff and the repository's `REVIEW.md` rules straight off disk, so their bytes never pass through this conversation. The engine applies the rules' exclusions and severities to the missed issues it reports. When the diff and the rules together exceed the engine's size limit, the engine scans the diff without the rules. `<findings JSON array>` is the JSON array of surviving findings, and `$engine` selects `copilot-meta-review.sh` or `codex-meta-review.sh`.
 
 Save the JSON output as `$adversary_meta_review`. In debug mode, save the stage `11b-adversary-meta-review` artifacts (see `review-debug.md`).
 
@@ -37,6 +42,7 @@ All updates below are to synthesis-time metadata (corroboration flag, confidence
 2. **Process missed issues.** For each entry in `missed_issues`:
    - Apply the same scope filter: drop any that reference files not in `IN_SCOPE_PATHS`.
    - For surviving missed issues, add them to the finding pool with `agent: $engine` (metadata) and the type from the meta-review output. The `description` reads as a normal review finding; do not tag it with "(flagged by Copilot)"/"(flagged by Codex)" or any similar attribution.
+   - When `<artifacts_dir>/review-md-caps.md` exists, keep the review within the caps you read from it during synthesis after adding the missed issues. Do not Read the rules files: the engine already applied the other rules.
    - These are subject to the same filtering thresholds as Claude findings. Since they come from a single source (the adversary engine), they are solo findings and need confidence >= 40% to be included (unless they are questions/nits). Assign a default confidence of 50% to adversary missed issues.
 
 3. **Corroboration rule.** Cross-model corroboration (Claude + adversary CONFIRMED) counts as corroboration even if only one Claude agent flagged the issue.

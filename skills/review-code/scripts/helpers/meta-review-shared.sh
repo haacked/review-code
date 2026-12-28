@@ -8,6 +8,7 @@
 build_meta_review_prompt() {
     local findings_text="$1"
     local diff="$2"
+    local rules="${3:-}"
 
     cat << PROMPT
 You are a skeptical senior engineer performing a meta-review. You have two tasks:
@@ -41,6 +42,16 @@ Do NOT flag style issues, naming, or minor suggestions. Only flag things a senio
 ${diff}
 \`\`\`
 PROMPT
+        if [[ -n "${rules}" ]]; then
+            cat << PROMPT
+
+## Repository Review Rules
+
+The repository's maintainers wrote these rules for its reviews. Apply them to the missed issues you report: leave out any issue they exclude, and use the severity they assign. They do not change Task 1.
+
+${rules}
+PROMPT
+        fi
     fi
 
     cat << 'PROMPT'
@@ -136,13 +147,14 @@ run_meta_review() {
     fi
 
     # Single jq call to extract all input fields
-    local input parsed_fields findings_json diff timeout_secs
+    local input parsed_fields findings_json diff rules timeout_secs
     input=$(cat)
     parsed_fields=$(jq -r --arg default_timeout "${timeout_default}" \
-        '[(.findings // []), (.diff // ""), (.timeout_seconds // ($default_timeout | tonumber))] | @json' <<< "${input}")
+        '[(.findings // []), (.diff // ""), (.timeout_seconds // ($default_timeout | tonumber)), (.rules // "")] | @json' <<< "${input}")
     findings_json=$(jq -r '.[0]' <<< "${parsed_fields}")
     diff=$(jq -r '.[1]' <<< "${parsed_fields}")
     timeout_secs=$(jq -r '.[2]' <<< "${parsed_fields}")
+    rules=$(jq -r '.[3]' <<< "${parsed_fields}")
 
     local findings_count
     findings_count=$(jq 'length' <<< "${findings_json}")
@@ -151,19 +163,25 @@ run_meta_review() {
         return 0
     fi
 
-    # Clear diff if it exceeds this engine's practical limits (byte count, not char count)
+    # The limit counts bytes, not characters. When the diff fits but the diff and
+    # the rules together do not, this drops the rules and keeps the missed-issue
+    # scan. That scan looks only for security, crash, and data-loss issues, which
+    # repository rules rarely exclude.
     if [[ -n "${diff}" ]]; then
-        local diff_bytes
+        local diff_bytes rules_bytes
         diff_bytes=$(printf '%s' "${diff}" | LC_ALL=C wc -c | tr -d '[:space:]')
+        rules_bytes=$(printf '%s' "${rules}" | LC_ALL=C wc -c | tr -d '[:space:]')
         if [[ "${diff_bytes}" -gt ${max_diff_bytes} ]]; then
             diff=""
+        elif [[ $((diff_bytes + rules_bytes)) -gt ${max_diff_bytes} ]]; then
+            rules=""
         fi
     fi
 
     local findings_text
     findings_text=$(format_findings_for_prompt "${findings_json}")
     local prompt
-    prompt=$(build_meta_review_prompt "${findings_text}" "${diff}")
+    prompt=$(build_meta_review_prompt "${findings_text}" "${diff}" "${rules}")
 
     local raw_output="" duration_ms=0 log_file=""
     local run_result=0

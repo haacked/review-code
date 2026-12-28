@@ -45,6 +45,16 @@ EOF
     chmod +x "$MOCK_DIR/copilot"
 }
 
+# Helper to create a mock copilot that saves its arguments, which carry the prompt
+create_recording_mock_copilot() {
+    cat > "$MOCK_DIR/copilot" << MOCKEOF
+#!/bin/bash
+printf '%s\n' "\$@" > "$TMP_DIR/copilot-args"
+echo '{"type":"result","content":"{\\"validations\\":[],\\"missed_issues\\":[]}"}'
+MOCKEOF
+    chmod +x "$MOCK_DIR/copilot"
+}
+
 # Helper to write input JSON to a tmpfile and run the script
 run_script_with_input() {
     local input="$1"
@@ -272,6 +282,46 @@ MOCKEOF
     verdict=$(echo "$output" | jq -r '.validations[0].verdict')
     [ "$available" = "true" ]
     [ "$verdict" = "CONFIRMED" ]
+}
+
+sample_rules() {
+    printf '%s\n' '### `REVIEW.md` (applies to every changed file)' '' "${1:-Do not flag missing docstrings.}"
+}
+
+@test "copilot-meta-review: puts the repository review rules in the missed-issue scan" {
+    create_recording_mock_copilot
+    local input
+    input=$(jq -n --argjson findings "$(sample_findings)" --arg diff "$(sample_diff)" \
+        --arg rules "$(sample_rules)" --argjson timeout_seconds 5 '$ARGS.named')
+    run_script_with_input "$input"
+    [ "$status" -eq 0 ]
+
+    grep -q '^## Repository Review Rules$' "$TMP_DIR/copilot-args"
+    grep -q '^### `REVIEW.md` (applies to every changed file)$' "$TMP_DIR/copilot-args"
+    grep -q '^Do not flag missing docstrings.$' "$TMP_DIR/copilot-args"
+}
+
+@test "copilot-meta-review: leaves the rules section out when there are no rules" {
+    create_recording_mock_copilot
+    run_with_sample_input
+    [ "$status" -eq 0 ]
+
+    grep -q '^## Task 2' "$TMP_DIR/copilot-args"
+    ! grep -q 'Repository Review Rules' "$TMP_DIR/copilot-args" || false
+}
+
+@test "copilot-meta-review: keeps the missed-issue scan and drops the rules when both exceed the size limit" {
+    create_recording_mock_copilot
+    local half
+    half=$(python3 -c "print('x' * 60000)")
+    local input
+    input=$(jq -n --argjson findings "$(sample_findings)" --arg diff "$half" --arg rules "$(sample_rules "$half")" \
+        --argjson timeout_seconds 5 '$ARGS.named')
+    run_script_with_input "$input"
+    [ "$status" -eq 0 ]
+
+    grep -q '^## Task 2' "$TMP_DIR/copilot-args"
+    ! grep -q 'Repository Review Rules' "$TMP_DIR/copilot-args" || false
 }
 
 # =============================================================================

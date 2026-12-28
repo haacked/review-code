@@ -153,7 +153,7 @@ guard_case() {
         schemas/user.json .github/PULL_REQUEST_TEMPLATE.md agents/code-reviewer-security.md
         skills/review-code/handlers/review.md CLAUDE.md docs/AGENTS.md .claude Makefile src/app.py
         .windsurf/rules/flags.md .clinerules/style.md .kiro/steering/product.md .roo/rules.md
-        .junie/guidelines.md .gemini/styleguide.md .changeset/brave-owls.md CLAUDE.local.md AGENTS.override.md backend/AGENTS.override.md charts/posthog/values.schema.json docs/guide.mdx x.MDX)
+        .junie/guidelines.md .gemini/styleguide.md .changeset/brave-owls.md CLAUDE.local.md AGENTS.override.md backend/AGENTS.override.md REVIEW.md services/billing/REVIEW.md charts/posthog/values.schema.json docs/guide.mdx x.MDX)
 
     run path_kinds "${paths[@]}"
 
