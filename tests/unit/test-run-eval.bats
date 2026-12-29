@@ -353,3 +353,102 @@ os.execv(sys.argv[1], sys.argv[1:])' "$HARNESS/evals/scripts/run-eval.sh" --benc
     run_eval --benchmark shell-script-issues --approach baseline --reps 1
     [ ! -e "$RESULTS/$RUN_ID/shell-script-issues/rep-1/changes.patch" ]
 }
+
+# Copy a root that has 2 tune fixtures, crafted-01 and crafted-02, and 2 held-out
+# ones, hidden-bug-01 and hidden-bug-02.
+# Sets: ROOT
+make_split_root() {
+    ROOT="$TEST_TMP/private root"
+    "$PROJECT_ROOT/tests/helpers/synthetic-eval.py" root "$ROOT" --crafted 2 --hidden-bugs 2
+}
+
+@test "run-eval: --fixtures reads fixtures and the registry from another root" {
+    make_split_root
+    run_eval --fixtures "$ROOT" --all --approach code-review --reps 1
+    [ "$status" -eq 0 ]
+    [ "$(call_count)" -eq 2 ]
+    jq -e --arg root "$ROOT" '.fixtures_root == $root and .split == "tune"
+        and .benchmarks == ["crafted-01", "crafted-02"]
+        and (.fixture_sha256 | keys) == .benchmarks' "$RESULTS/$RUN_ID/manifest.json"
+
+    run_eval --benchmark breaking-changes --approach code-review --reps 1
+    jq -e '.fixtures_root == "evals/benchmarks" and (.fixture_sha256["breaking-changes"] | length) == 64' \
+        "$RESULTS/$RUN_ID/manifest.json"
+
+    run_eval --fixtures "$TEST_TMP/nowhere" --all
+    [ "$status" -ne 0 ]
+}
+
+@test "run-eval: a relative --fixtures root is recorded as an absolute path" {
+    make_split_root
+    cd "$TEST_TMP"
+    run_eval --fixtures "private root" --benchmark crafted-01 --approach code-review --reps 1
+    [ "$status" -eq 0 ]
+    [ "$(jq -r .fixtures_root "$RESULTS/$RUN_ID/manifest.json")" = "$ROOT" ]
+}
+
+@test "run-eval: refuses a TMPDIR inside the fixture root" {
+    make_split_root
+    mkdir -p "$ROOT/tmp"
+    TMPDIR="$ROOT/tmp" run_eval --fixtures "$ROOT" --all --approach code-review --reps 1
+    [ "$status" -ne 0 ]
+    [ "$(call_count)" -eq 0 ]
+}
+
+@test "run-eval: --benchmark takes a list" {
+    run_eval --benchmark breaking-changes,unsafe-api --approach code-review --reps 1
+    [ "$status" -eq 0 ]
+    jq -e '.benchmarks == ["breaking-changes", "unsafe-api"]' "$RESULTS/$RUN_ID/manifest.json"
+
+    local list
+    for list in "unsafe-api,unsafe-api" "unsafe-api,no-such-fixture"; do
+        run_eval --benchmark "$list" --approach code-review --reps 1
+        [ "$status" -ne 0 ]
+    done
+    [ "$(call_count)" -eq 2 ]
+}
+
+@test "run-eval: --split picks the fixtures, and no output names a held-out one" {
+    make_split_root
+    export STUB_FAIL_CALL=1
+    run_eval --fixtures "$ROOT" --all --split holdout --approach code-review --reps 1
+    [ "$status" -ne 0 ]
+    [ "$(call_count)" -eq 2 ]
+    refute grep -q hidden <<< "$output"
+    [[ "$output" == *"1 of 2 review(s) failed"* ]]
+    jq -e '.split == "holdout" and .benchmarks == ["hidden-bug-01", "hidden-bug-02"]' "$RESULTS/$RUN_ID/manifest.json"
+    grep -q "hidden-bug-01" "$RESULTS/$RUN_ID/held-out.log"
+
+    unset STUB_FAIL_CALL
+    run_eval --fixtures "$ROOT" --all --split all --approach code-review --reps 1
+    [ "$status" -eq 0 ]
+    [ "$(call_count)" -eq 6 ]
+    refute grep -q hidden <<< "$output"
+    [[ "$output" == *"Benchmarks: crafted-01, crafted-02 and 2 held-out"* ]]
+}
+
+@test "run-eval: a held-out fixture cannot be run on its own" {
+    make_split_root
+    local args
+    for args in "--benchmark hidden-bug-01" "--benchmark hidden-bug-01 --split all" "--category cases --split holdout" "--sample --split all" "--all --split other"; do
+        # shellcheck disable=SC2086
+        run_eval --fixtures "$ROOT" $args --approach code-review --reps 1
+        [ "$status" -ne 0 ]
+        refute grep -q hidden <<< "$output"
+    done
+    [ "$(call_count)" -eq 0 ]
+}
+
+@test "run-eval: refuses a root with an invalid fixture without naming a held-out one" {
+    make_split_root
+    jq '.kind = "healthy"' "$ROOT/cases/hidden-bug-01/metadata.json" > "$TEST_TMP/m" && cp "$TEST_TMP/m" "$ROOT/cases/hidden-bug-01/metadata.json"
+    jq 'del(.origin)' "$ROOT/cases/crafted-01/metadata.json" > "$TEST_TMP/m" && cp "$TEST_TMP/m" "$ROOT/cases/crafted-01/metadata.json"
+    echo "{broken" > "$ROOT/cases/hidden-bug-02/metadata.json"
+    run_eval --fixtures "$ROOT" --all --approach code-review --reps 1
+    [ "$status" -ne 0 ]
+    [ "$(call_count)" -eq 0 ]
+    [[ "$output" == *"crafted-01"*"origin"* ]]
+    [ "$(grep -c "a held-out fixture: a bug fixture needs expected findings" <<< "$output")" -eq 1 ]
+    [ "$(grep -c "a held-out fixture: kind is not one of" <<< "$output")" -eq 1 ]
+    refute grep -q hidden <<< "$output"
+}

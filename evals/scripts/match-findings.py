@@ -6,10 +6,14 @@ Usage: match-findings.py <rep-dir> --answer-key <path> [--model <model>]
 Reads findings.json, which normalize-findings.py writes, and writes match.json:
   model, models        the model asked for, and the ones that answered
   cost_usd             0 when there was nothing to match, so no call
-  expected_findings    [{id, findings, reason, caught, caught_important}]
+  scorer_sha256        identifies the prompt and the code that made the score
+  answer_key_sha256    identifies the entries that the findings were matched to
+  expected_findings    [{id, area, findings, reason, caught, caught_important}]
   false_positive_traps, known_issues
                        [{id, findings, reason}]
   unmatched_findings   the findings that match none of the above
+  noise                how many findings, by severity, match no expected finding
+                       and no known issue. A trap hit counts.
   recall, precision    in the shape that score-eval.sh's keyword matcher uses
 
 Findings are numbered from 1, in findings.json's order. `findings` lists every
@@ -26,8 +30,8 @@ malformed reply exits 1 and leaves no match.json.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -35,6 +39,12 @@ from typing import Any
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).parent / "helpers"))
 
+from matcher_input import (  # noqa: E402
+    GROUPS,
+    answer_key_hash,
+    describe_key,
+    neutral,
+)
 from model_call import (  # noqa: E402
     DEFAULT_MODEL,
     EvalError,
@@ -42,7 +52,15 @@ from model_call import (  # noqa: E402
     write_json,
 )
 
-GROUPS = ("expected_findings", "false_positive_traps", "known_issues")
+SCRIPTS = Path(__file__).resolve().parent
+# A change to any of these can change a score of the same review.
+SCORER = (
+    SCRIPTS / "match-findings.py",
+    SCRIPTS / "normalize-findings.py",
+    SCRIPTS / "helpers/matcher_input.py",
+    SCRIPTS / "helpers/model_call.py",
+    SCRIPTS.parents[1] / "skills/review-code/scripts/parse-review-findings.sh",
+)
 PROMPT = """\
 You grade a code review against an answer key. The user message is a JSON object:
 
@@ -76,45 +94,12 @@ the finding that decided it, or in the closest finding when nothing matches.
 {"expected_findings": [{"number": 1, "findings": [2], "reason": "..."}], \
 "false_positive_traps": [{"number": 1, "findings": [], "reason": "..."}], \
 "known_issues": []}"""
-LABEL = re.compile(
-    r"^[`*_\[(]*(blocking|suggestion|question|nit|important|pre[-_ ]existing)[`*_\])]*"
-    r"\s*(?:\([^)]*\))?[`*_]*\s*:[`*_]*\s*",
-    re.I | re.M,
-)
-# The link text can hold brackets, and the URL can hold parentheses.
-LINK = re.compile(
-    r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(https?://(?:[^()\s]|\([^()\s]*\))+\)"
-)
-ATTRIBUTION = re.compile(r"^\*From:.*$|\(\d+% confidence\)", re.M)
-
-
-def neutral(text: str) -> str:
-    """Remove the formatting that shows which tool wrote a finding."""
-    text = LABEL.sub("", ATTRIBUTION.sub("", text.strip()))
-    text = LINK.sub(r"\1", text)
-    text = re.sub(r"^\s*(`{3,}|~{3,}).*$", "", text, flags=re.M)
-    return " ".join(text.replace("**", "").split())
-
-
-def describe(number: int, entry: dict[str, Any]) -> dict[str, Any]:
-    start, end = entry.get("line_start"), entry.get("line_end")
-    return {
-        "number": number,
-        "file": entry.get("file"),
-        "lines": None
-        if start is None
-        else f"{start}-{end if end is not None else start}",
-        "description": entry["description"],
-    }
 
 
 def matcher_input(
     findings: list[dict[str, Any]], key: dict[str, Any]
 ) -> dict[str, Any]:
-    data: dict[str, Any] = {
-        group: [describe(n, entry) for n, entry in enumerate(key.get(group) or [], 1)]
-        for group in GROUPS
-    }
+    data = describe_key(key)
     data["findings"] = [
         {
             "number": number,
@@ -160,6 +145,13 @@ def check_reply(reply: Any, data: dict[str, Any]) -> None:
                 raise EvalError(f"{where} has no reason")
 
 
+def scorer_hash() -> str:
+    digest = hashlib.sha256()
+    for path in SCORER:
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 def match(
     findings: list[dict[str, Any]], key: dict[str, Any], model: str, saved: Path
 ) -> dict[str, Any]:
@@ -193,7 +185,8 @@ def match(
             for number, entry in enumerate(key.get(group) or [], 1)
         ]
     expected, traps, known = (rows[group] for group in GROUPS)
-    for row in expected:
+    for row, entry in zip(expected, key["expected_findings"]):
+        row["area"] = entry.get("area")
         row["caught"] = bool(row["findings"])
         row["caught_important"] = bool(important.intersection(row["findings"]))
 
@@ -202,16 +195,21 @@ def match(
         for group in (expected, traps, known)
     )
     trapped -= hits
+    noise = set(range(1, len(findings) + 1)) - hits - real
     weights = {
         entry["id"]: entry.get("weight", 1) for entry in key["expected_findings"]
     }
     caught = [row["id"] for row in expected if row["caught"]]
     return {
         **record,
+        "scorer_sha256": scorer_hash(),
+        "answer_key_sha256": answer_key_hash(key),
         **rows,
-        "unmatched_findings": sorted(
-            set(range(1, len(findings) + 1)) - hits - trapped - real
-        ),
+        "unmatched_findings": sorted(noise - trapped),
+        "noise": {
+            "important": len(noise & important),
+            "minor": len(noise - important),
+        },
         "recall": {
             "weighted": round(
                 sum(weights[name] for name in caught) / (sum(weights.values()) or 1), 2
@@ -225,7 +223,9 @@ def match(
         "precision": {
             "true_positives": len(hits),
             "false_positives": len(trapped),
-            "traps_triggered": [row["id"] for row in traps if row["findings"]],
+            "traps_triggered": [
+                row["id"] for row in traps if trapped.intersection(row["findings"])
+            ],
             "ratio": round(len(hits) / (len(hits | trapped)), 2)
             if hits | trapped
             else 1,

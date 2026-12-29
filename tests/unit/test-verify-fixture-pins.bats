@@ -279,3 +279,31 @@ make_fixture() {
     [ "$status" -eq 0 ]
     grep -qxF "$store/objects" "$EVAL_PIN_CACHE/acme/widgets.git/objects/info/alternates"
 }
+
+@test "verify-fixture-pins: --all checks held-out fixtures and never names one" {
+    local id split root="$TEST_DIR/root"
+    export EVAL_BENCHMARKS_DIR="$root"
+    mkdir -p "$root/cases"
+    for id in shown hidden-ok hidden-bad hidden-unfetched hidden-unreadable; do
+        split=holdout
+        [[ "$id" != shown ]] || split=tune
+        mv "$(make_fixture "$id" "$BASE" "$TEXT" "$TEXT" "$BASE")" "$root/cases/$id"
+        jq --arg split "$split" '.split = $split' "$root/cases/$id/metadata.json" > "$TEST_DIR/new"
+        mv "$TEST_DIR/new" "$root/cases/$id/metadata.json"
+    done
+    jq -n '{benchmarks: [$ARGS.positional[] | {id: ., category: "cases"}]}' \
+        --args shown hidden-ok > "$root/registry.json"
+    run "$SCRIPT" --all
+    [ "$status" -eq 0 ]
+    [ "$output" = $'ok shown\nok a held-out fixture' ]
+
+    sed -i.bak "s/$TEXT/$HEAD_SHA/" "$root/cases/hidden-bad/metadata.json"
+    sed -i.bak "s|pull/7|pull/98765|" "$root/cases/hidden-unfetched/metadata.json"
+    rm "$root/cases/hidden-unreadable/metadata.json"
+    jq -n '{benchmarks: [$ARGS.positional[] | {id: ., category: "cases"}]}' \
+        --args hidden-bad hidden-unfetched hidden-unreadable > "$root/registry.json"
+    run "$SCRIPT" --all
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"3 fixture(s) failed"* ]]
+    [[ "$output" != *hidden* && "$output" != *98765* ]]
+}

@@ -490,11 +490,21 @@ matched() {
     write_findings "nothing" "E1 minor" "!E1 important" "T1" "K1"
     match --model judge
     [ "$status" -eq 0 ]
-    matched '.expected_findings[0] == {id: "off-by-one", findings: [2, 3], reason: "Stub reason.", caught: true, caught_important: true}'
+    matched '.expected_findings[0] == {id: "off-by-one", area: null, findings: [2, 3], reason: "Stub reason.", caught: true, caught_important: true}'
     matched '.expected_findings[1] | .caught == false and .caught_important == false'
     matched '.false_positive_traps[0].findings == [4] and .known_issues[0].findings == [5]'
     matched '.unmatched_findings == [1]'
     matched '.model == "judge" and .models == ["judge-resolved"] and .cost_usd == 0.02'
+}
+
+@test "match: noise leaves out expected findings and known issues, and counts traps" {
+    write_findings "!E1" "K1" "!K1" "!T1" "other" "!another"
+    match
+    matched '.noise == {important: 2, minor: 1} and .precision.traps_triggered == ["fine-already"]'
+    # A finding that catches an expected one is not a trap hit.
+    write_findings "!E1 and T1"
+    match
+    matched '.noise == {important: 0, minor: 0} and .precision.traps_triggered == []'
 }
 
 @test "match: a finding caught only as minor is not caught as important" {

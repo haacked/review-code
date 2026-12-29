@@ -138,7 +138,7 @@ fixture_score() {
         and (.matching.recall.findings_missed | length) == 4
         and .matching.precision == {true_positives: 1, false_positives: 1, traps_triggered: .matching.precision.traps_triggered, ratio: 0.5}
         and .matching.model == "judge" and .matching.cost_usd == 0.02
-        and .findings == {source: "json", fallback: false, total: 3, important: 1, without_severity: 0, unmatched: 1}' "$rep"
+        and .findings == {source: "json", fallback: false, extraction_models: [], total: 3, important: 1, without_severity: 0, unmatched: 1}' "$rep"
     jq -e '.matcher_disagreements | any(.id == "eval-command-injection" and .keyword and (.matcher | not) and .reason == "Stub reason.")' "$rep"
     [ "$(matcher_calls)" -eq 1 ]
 }
@@ -271,6 +271,93 @@ fixture_score() {
     refute grep -q 'null\|error' <<< "$output"
     # The matcher's recall, not the keyword matcher's zero.
     grep -qE 'shell-script-issues +1 +abc123 +0?\.[1-9]' <<< "$output"
+}
+
+@test "score-eval: records what compare needs to check and to count" {
+    make_run run-b code-review 1
+    write_code_review "$HARNESS/$REPS_DIR/rep-1" "!E1" "!T1" "other" "!another"
+    echo '{"total_cost_usd": 0.5, "duration_ms": 61000}' > "$HARNESS/$REPS_DIR/rep-1/envelope.json"
+    score_with_matcher run-b
+    [ "$status" -eq 0 ]
+    local score="$HARNESS/$REPS_DIR/rep-1/score.json"
+    jq -e '.review == {cost_usd: 0.5, duration_ms: 61000}
+        and .matching.noise == {important: 2, minor: 1}
+        and (.matching.expected_findings | length) == 5 and .matching.expected_findings[0].area == "correctness"
+        and .matching.trap_count > 0
+        and (.matching | (.scorer_sha256 | length) == 64 and (.answer_key_sha256 | length) == 64)' "$score"
+
+    # The hash changes with the matcher's prompt, and not with the review.
+    local before
+    before=$(jq -r .matching.scorer_sha256 "$score")
+    write_code_review "$HARNESS/$REPS_DIR/rep-1" "E2"
+    score_with_matcher run-b
+    [ "$(jq -r .matching.scorer_sha256 "$score")" = "$before" ]
+    sed -i.bak 's/You grade a code review/You strictly grade a code review/' "$HARNESS/evals/scripts/match-findings.py"
+    score_with_matcher run-b
+    [ "$(jq -r .matching.scorer_sha256 "$score")" != "$before" ]
+}
+
+# Make a run over a root with one healthy, one tune bug, and one held-out fixture.
+make_private_run() {
+    ROOT="$TEST_TMP/private"
+    "$PROJECT_ROOT/tests/helpers/synthetic-eval.py" root "$ROOT" --bugs 1 --healthy 1 --hidden-bugs 1
+    mkdir -p "$RESULTS/run-p"
+    jq -n --arg root "$ROOT" '{
+        approach: "skill", git_sha: "abc123", timestamp: "2026-12-29T00:00:00Z", reps: 1,
+        fixtures_root: $root, benchmarks: ["bug-01", "healthy-01", "hidden-bug-01"]
+    }' > "$RESULTS/run-p/manifest.json"
+    local id
+    for id in bug-01 healthy-01 hidden-bug-01; do
+        mkdir -p "$RESULTS/run-p/$id/rep-1"
+        printf '## Suggested Comments\n\n#### `a.py:1`\n\n`blocking`: E1 problem.\n' > "$RESULTS/run-p/$id/rep-1/review.md"
+    done
+}
+
+@test "score-eval: reads the answer keys of the root that the manifest names" {
+    make_private_run
+    score_with_matcher run-p
+    [ "$status" -eq 0 ]
+    jq -e '.recall.important.caught == ["finding-0"]' "$RESULTS/run-p/bug-01/score.json"
+    jq -e '.matching.noise.important == 1' "$RESULTS/run-p/healthy-01/rep-1/score.json"
+}
+
+@test "score-eval: a held-out fixture is scored, and no output or history names it" {
+    make_private_run
+    score_with_matcher run-p
+    [ "$status" -eq 0 ]
+    [ -e "$RESULTS/run-p/hidden-bug-01/rep-1/score.json" ]
+    [ -e "$RESULTS/run-p/hidden-bug-01/score.json" ]
+    refute grep -q hidden <<< "$output"
+    refute grep -q hidden "$HISTORY"
+
+    rm "$RESULTS/run-p/hidden-bug-01/rep-1/review.md"
+    score_with_matcher run-p
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"1 review(s) could not be scored"* ]]
+    refute grep -q hidden <<< "$output"
+
+    echo "{broken" > "$ROOT/cases/hidden-bug-01/metadata.json"
+    score_with_matcher run-p
+    refute grep -q hidden <<< "$output"
+}
+
+@test "score-eval: a broken answer key does not stop the fixtures after it" {
+    make_private_run
+    echo "{broken" > "$ROOT/cases/bug-01/answer-key.json"
+    score_with_matcher run-p
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not be scored"* ]]
+    [ -e "$RESULTS/run-p/hidden-bug-01/score.json" ]
+}
+
+@test "score-eval: a healthy fixture has no recall to average" {
+    make_private_run
+    score_with_matcher run-p
+    jq -e '.composite_score == null' "$RESULTS/run-p/healthy-01/rep-1/score.json"
+    run "$HARNESS/evals/scripts/report.sh"
+    [ "$status" -eq 0 ]
+    grep -q bug-01 <<< "$output"
+    refute grep -q healthy-01 <<< "$output"
 }
 
 # Args: $1 = run id, $2 = approach, $3 = rep, $4 = composite score

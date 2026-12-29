@@ -6,6 +6,11 @@
 #   BENCHMARKS_DIR, REGISTRY - The fixture root and its registry.json. Set
 #                              EVAL_BENCHMARKS_DIR to read fixtures from
 #                              another root.
+#   use_fixture_root()       - Switch both to another root
+#   recorded_fixture_root()  - The name of the current root for a manifest
+#   is_tune_fixture()        - Whether a fixture's id can be printed
+#   run_for_fixture()        - Run a command, and hide its output for a held-out
+#                              fixture
 #   CRAFTED_REVIEW_BRANCH    - The branch a crafted fixture's review repo puts
 #                              diff.patch on
 #   parse_benchmark_pr_url() - Split a GitHub PR URL into org, repo, and number
@@ -32,8 +37,26 @@
 #                      (default: ~/.cache/review-code-evals/pins).
 #   EVAL_PIN_REMOTE    Fetch URL (default: https://github.com/<org>/<repo>.git).
 
-BENCHMARKS_DIR="${EVAL_BENCHMARKS_DIR:-${EVALS_DIR}/benchmarks}"
-REGISTRY="${BENCHMARKS_DIR}/registry.json"
+CHECKED_IN_ROOT="evals/benchmarks"
+
+# Args: $1 = an absolute path, or a path relative to this checkout
+# Sets: BENCHMARKS_DIR and REGISTRY
+use_fixture_root() {
+    BENCHMARKS_DIR="$1"
+    [[ "$1" == /* ]] || BENCHMARKS_DIR="${EVALS_DIR%/*}/$1"
+    REGISTRY="${BENCHMARKS_DIR}/registry.json"
+}
+use_fixture_root "${EVAL_BENCHMARKS_DIR:-${CHECKED_IN_ROOT}}"
+
+# The checked-in root gets a relative name, because its path differs between
+# worktrees.
+recorded_fixture_root() {
+    if [[ "${BENCHMARKS_DIR}" -ef "${EVALS_DIR%/*}/${CHECKED_IN_ROOT}" ]]; then
+        echo "${CHECKED_IN_ROOT}"
+    else
+        (cd "${BENCHMARKS_DIR}" && pwd -P)
+    fi
+}
 # The reviewer reads the branch name, so it says nothing about the fixture.
 CRAFTED_REVIEW_BRANCH="feature"
 PIN_CACHE="${EVAL_PIN_CACHE:-${XDG_CACHE_HOME:-${HOME}/.cache}/review-code-evals/pins}"
@@ -210,6 +233,33 @@ resolve_benchmark_dir() {
         return 1
     fi
     echo "${BENCHMARKS_DIR}/${category}/${id}"
+}
+
+# Whether a fixture is in the tune split. No script prints the id of any other
+# fixture. One whose split cannot be read counts as held out.
+# Args: $1 = benchmark ID
+is_tune_fixture() {
+    local dir
+    dir=$(resolve_benchmark_dir "$1" 2> /dev/null) \
+        && [[ "$(jq -r '.split' "${dir}/metadata.json" 2> /dev/null)" == "tune" ]]
+}
+
+# Run a command that works on one fixture, in this shell. For a held-out fixture,
+# print only a count, and send the command's output to a log.
+# Args: $1 = benchmark ID, $2 = log file, $3 = what the script is doing, such as
+#       "Scoring", remaining = the command
+# Adds to: HELD_OUT_COUNT
+HELD_OUT_COUNT=0
+run_for_fixture() {
+    local id="$1" log="$2" doing="$3"
+    shift 3
+    if is_tune_fixture "${id}"; then
+        "$@"
+    else
+        HELD_OUT_COUNT=$((HELD_OUT_COUNT + 1))
+        echo "${doing} held-out fixture ${HELD_OUT_COUNT}"
+        "$@" >> "${log}" 2>&1
+    fi
 }
 
 # Generic match check for findings and traps.
