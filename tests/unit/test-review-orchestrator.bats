@@ -1075,9 +1075,20 @@ benchmark_pr_data() {
     printf '## Problem\n\nThe description at the frozen commit.\n' > "$BATS_TEST_TMPDIR/pr-body.md"
     export REVIEW_CODE_FROZEN_PR_BODY="$BATS_TEST_TMPDIR/pr-body.md"
 
-    result=$(apply_benchmark_pr_overrides "$(benchmark_pr_data)")
+    result=$(apply_benchmark_pr_overrides "$(benchmark_pr_data | jq '.linked_issues = [{number: 1, body: "names the fix"}]')")
 
     [ "$(echo "$result" | jq -r '.body')" = "$(cat "$BATS_TEST_TMPDIR/pr-body.md")" ]
+    echo "$result" | jq -e '.linked_issues == []'
+}
+
+@test "apply_benchmark_pr_overrides: a pinned commit replaces the live head commit" {
+    source "$PROJECT_ROOT/skills/review-code/scripts/review-orchestrator.sh"
+    unset REVIEW_CODE_FROZEN_DIFF REVIEW_CODE_FROZEN_PR_BODY
+    export REVIEW_CODE_PR_SHA=abc123
+
+    result=$(apply_benchmark_pr_overrides "$(benchmark_pr_data | jq '.head_sha = "later"')")
+
+    [ "$(echo "$result" | jq -r '.head_sha')" = "abc123" ]
 }
 
 @test "apply_benchmark_pr_overrides: a missing frozen body fails instead of reviewing with the live one" {

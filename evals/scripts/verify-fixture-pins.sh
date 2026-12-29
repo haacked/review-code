@@ -16,19 +16,14 @@
 # from the PR's refs/pull/N/head, because pr-worktree.sh refuses a pin that
 # is not.
 #
-# Environment:
-#   EVAL_OBJECT_STORE  A local clone whose objects the cache borrows, so a fetch
-#                      downloads only the PR's own commits. Without it, the
-#                      first fetch downloads the repository's full history.
-#   EVAL_PIN_CACHE     Where the per-repository cache lives
-#                      (default: ~/.cache/review-code-evals/pins).
-#   EVAL_PIN_REMOTE    Fetch URL (default: https://github.com/<org>/<repo>.git).
+# EVAL_OBJECT_STORE, EVAL_PIN_CACHE, and EVAL_PIN_REMOTE set where the commits come
+# from. See helpers/eval-helpers.sh.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC2034  # eval-helpers.sh reads EVALS_DIR
 EVALS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-PIN_CACHE="${EVAL_PIN_CACHE:-${XDG_CACHE_HOME:-${HOME}/.cache}/review-code-evals/pins}"
 
 source "${SCRIPT_DIR}/helpers/eval-helpers.sh"
 
@@ -40,58 +35,6 @@ fixture_dir() {
     else
         resolve_benchmark_dir "$1"
     fi
-}
-
-# Create the bare cache for one repository and point it at EVAL_OBJECT_STORE.
-# Args: $1 = org/repo
-# Outputs: the cache path
-cache_for() {
-    local cache="${PIN_CACHE}/$1.git"
-    git init --quiet --bare "${cache}"
-    if [[ -n "${EVAL_OBJECT_STORE:-}" ]]; then
-        local objects="${EVAL_OBJECT_STORE%/}/objects"
-        [[ -d "${EVAL_OBJECT_STORE%/}/.git/objects" ]] && objects="${EVAL_OBJECT_STORE%/}/.git/objects"
-        echo "${objects}" > "${cache}/objects/info/alternates"
-    fi
-    echo "${cache}"
-}
-
-# Args: $1 = org/repo
-remote_for() {
-    echo "${EVAL_PIN_REMOTE:-https://github.com/$1.git}"
-}
-
-# Fetch refs/pull/N/head for every PR fixture. Each repository gets one fetch.
-# Args: fixture directories
-fetch_pr_heads() {
-    local -A numbers=()
-    local dir pr_org pr_repo pr_number
-    for dir in "$@"; do
-        parse_benchmark_pr_url "$(jq -r '.source_url // ""' "${dir}/metadata.json")" || continue
-        numbers["${pr_org}/${pr_repo}"]+=" ${pr_number}"
-    done
-
-    local key number
-    for key in "${!numbers[@]}"; do
-        local refspecs=()
-        for number in ${numbers[${key}]}; do
-            refspecs+=("+refs/pull/${number}/head:refs/pull/${number}/head")
-        done
-        git -C "$(cache_for "${key}")" fetch --quiet --no-tags "$(remote_for "${key}")" "${refspecs[@]}" \
-            || echo "Warning: could not fetch PR heads for ${key}" >&2
-    done
-}
-
-# Args: $1 = cache, $2 = remote URL, remaining = commit shas
-fetch_missing_commits() {
-    local cache="$1" remote="$2"
-    shift 2
-    local sha missing=()
-    for sha in "$@"; do
-        git -C "${cache}" cat-file -e "${sha}^{commit}" 2> /dev/null || missing+=("${sha}")
-    done
-    [[ ${#missing[@]} -eq 0 ]] \
-        || git -C "${cache}" fetch --quiet --no-tags "${remote}" "${missing[@]}" 2> /dev/null || true
 }
 
 # List each file the patch touches, as "text<TAB>path" or "binary<TAB>path".
@@ -211,15 +154,13 @@ patch_mismatches() {
 verify_fixture() {
     local dir="$1" id
     id=$(basename "${dir}")
-    local pr_org pr_repo pr_number
-    if ! parse_benchmark_pr_url "$(jq -r '.source_url // ""' "${dir}/metadata.json")"; then
+    # shellcheck disable=SC2034  # read_pr_pins sets source_url
+    local source_url source_sha base_sha pr_org pr_repo pr_number
+    if ! read_pr_pins "${dir}"; then
         echo "skip ${id}: not a PR fixture"
         return 0
     fi
 
-    local source_sha base_sha
-    source_sha=$(jq -r '.source_sha // ""' "${dir}/metadata.json")
-    base_sha=$(jq -r '.base_sha // ""' "${dir}/metadata.json")
     if [[ -z "${source_sha}" || -z "${base_sha}" ]]; then
         echo "FAIL ${id}: metadata.json needs both source_sha and base_sha"
         return 1
