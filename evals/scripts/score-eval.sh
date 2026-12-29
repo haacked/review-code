@@ -12,7 +12,10 @@
 # 2. LLM-as-judge scoring (actionability, specificity, signal-to-noise)
 # 3. LLM readability judge (cold-reader score per finding, no answer key)
 #
-# Outputs per-benchmark score JSON and appends to evals/history/scores.jsonl.
+# Scores each repetition in <benchmark-id>/rep-<k>/, writes score.json next to its
+# review, and appends the score to evals/history/scores.jsonl. A repetition that
+# the manifest lists but that has no review fails the command. A run from before
+# repetitions keeps its one review in <benchmark-id>/, and scores as rep 1.
 
 set -euo pipefail
 
@@ -305,15 +308,29 @@ compute_composite() {
     echo "scale=2; 0.45 * ${recall} + 0.25 * ${precision} + 0.30 * (${overall} / 5)" | bc
 }
 
-# Score a single benchmark
-# Args: $1 = run ID, $2 = benchmark ID, $3 = skip LLM (true/false)
-score_benchmark() {
+# List the directories that should hold a benchmark's reviews.
+# Args: $1 = benchmark's result directory, $2 = the manifest's reps, empty for a
+#       run from before repetitions
+review_dirs() {
+    local rep
+    [[ -n "$2" ]] || echo "$1"
+    for ((rep = 1; rep <= ${2:-0}; rep++)); do
+        echo "$1/rep-${rep}"
+    done
+}
+
+# Score one repetition of a benchmark
+# Args: $1 = run ID, $2 = benchmark ID, $3 = directory that holds review.md,
+#       $4 = skip LLM (true/false)
+score_review() {
     local run_id="$1"
     local benchmark_id="$2"
-    local skip_llm="${3:-false}"
+    local result_dir="$3"
+    local skip_llm="${4:-false}"
 
-    local result_dir="${RESULTS_DIR}/${run_id}/${benchmark_id}"
     local review_file="${result_dir}/review.md"
+    local rep=1
+    [[ "${result_dir##*/}" != rep-* ]] || rep="${result_dir##*/rep-}"
 
     if [[ ! -f "${review_file}" ]]; then
         echo "Error: review file not found at ${review_file}" >&2
@@ -359,6 +376,7 @@ score_benchmark() {
         --arg run_id "${run_id}" \
         --arg approach "${approach}" \
         --arg benchmark_id "${benchmark_id}" \
+        --argjson rep "${rep}" \
         --arg git_sha "${git_sha}" \
         --arg timestamp "${timestamp}" \
         --argjson pattern "${pattern_score}" \
@@ -369,6 +387,7 @@ score_benchmark() {
             run_id: $run_id,
             approach: $approach,
             benchmark_id: $benchmark_id,
+            rep: $rep,
             git_sha: $git_sha,
             timestamp: $timestamp,
             pattern_matching: $pattern,
@@ -431,10 +450,20 @@ main() {
         exit 1
     fi
 
+    # The parser reads review-code's findings only. It finds nothing in a
+    # /code-review report, which would score as zero recall.
+    if [[ "$(jq -r '.approach // ""' "${run_dir}/manifest.json" 2> /dev/null)" == "code-review" ]]; then
+        echo "Error: ${run_id} is a code-review run, and score-eval.sh can't parse its findings yet" >&2
+        exit 1
+    fi
+
     # Collect benchmarks to score
-    local benchmarks=()
+    local benchmarks=() reps
+    reps=$(jq -r '.reps // empty' "${run_dir}/manifest.json" 2> /dev/null || true)
     if [[ -n "${benchmark_id}" ]]; then
         benchmarks=("${benchmark_id}")
+    elif [[ -n "${reps}" ]]; then
+        mapfile -t benchmarks < <(jq -r '.benchmarks[]' "${run_dir}/manifest.json")
     else
         # Score all benchmarks in the run
         while IFS= read -r dir; do
@@ -456,16 +485,21 @@ main() {
 
     local total_composite=0
     local count=0
+    local failed=0
 
+    local id dir score
     for id in "${benchmarks[@]}"; do
-        echo "Scoring: ${id}"
-        if score_benchmark "${run_id}" "${id}" "${skip_llm}"; then
-            local score
-            score=$(jq -r '.composite_score' "${RESULTS_DIR}/${run_id}/${id}/score.json")
-            total_composite=$(echo "${total_composite} + ${score}" | bc)
-            count=$((count + 1))
-        fi
-        echo ""
+        while IFS= read -r dir; do
+            echo "Scoring: ${dir#"${run_dir}/"}"
+            if score_review "${run_id}" "${id}" "${dir}" "${skip_llm}"; then
+                score=$(jq -r '.composite_score' "${dir}/score.json")
+                total_composite=$(echo "${total_composite} + ${score}" | bc)
+                count=$((count + 1))
+            else
+                failed=$((failed + 1))
+            fi
+            echo ""
+        done < <(review_dirs "${run_dir}/${id}" "${reps}")
     done
 
     if [[ ${count} -gt 0 ]]; then
@@ -475,6 +509,10 @@ main() {
     fi
 
     echo "Scores appended to: ${HISTORY_FILE}"
+    if [[ ${failed} -gt 0 ]]; then
+        echo "${failed} review(s) could not be scored" >&2
+        exit 1
+    fi
 }
 
 main "$@"

@@ -1181,7 +1181,9 @@ determine_file_ref() {
 # strips the PR's comments so the reviewer does not see what other reviewers
 # found. REVIEW_CODE_FROZEN_PR_BODY replaces the description, because an author
 # edits it as review fixes land and the live body can name the fix for the bug
-# the benchmark expects the reviewer to find.
+# the benchmark expects the reviewer to find. The linked issues go too, because
+# pr-context.sh reads them from the live body. REVIEW_CODE_PR_SHA replaces the
+# head commit, because reviewers are told to fetch files from GitHub at it.
 # Args: $1 = pr-context.sh JSON
 # Outputs: the JSON with the overrides applied
 apply_benchmark_pr_overrides() {
@@ -1196,7 +1198,11 @@ apply_benchmark_pr_overrides() {
             error "REVIEW_CODE_FROZEN_PR_BODY ${REVIEW_CODE_FROZEN_PR_BODY} does not exist"
             return 1
         fi
-        pr_data=$(echo "${pr_data}" | jq --rawfile body "${REVIEW_CODE_FROZEN_PR_BODY}" '.body = $body')
+        pr_data=$(echo "${pr_data}" | jq --rawfile body "${REVIEW_CODE_FROZEN_PR_BODY}" '.body = $body | .linked_issues = []')
+    fi
+
+    if [[ -n "${REVIEW_CODE_PR_SHA:-}" ]]; then
+        pr_data=$(echo "${pr_data}" | jq --arg sha "${REVIEW_CODE_PR_SHA}" '.head_sha = $sha')
     fi
 
     echo "${pr_data}"

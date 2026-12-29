@@ -38,12 +38,13 @@ color_score() {
 # Args: stdin = JSONL lines to display
 show_table() {
     # Print header
-    printf "${BOLD}%-22s %-10s %-20s %-10s %-8s %-8s %-8s %-8s %-10s${NC}\n" \
-        "Run" "Approach" "Benchmark" "SHA" "Recall" "Precis." "LLM" "Read." "Composite"
-    printf "%-22s %-10s %-20s %-10s %-8s %-8s %-8s %-8s %-10s\n" \
+    printf "${BOLD}%-22s %-10s %-20s %-4s %-10s %-8s %-8s %-8s %-8s %-10s${NC}\n" \
+        "Run" "Approach" "Benchmark" "Rep" "SHA" "Recall" "Precis." "LLM" "Read." "Composite"
+    printf "%-22s %-10s %-20s %-4s %-10s %-8s %-8s %-8s %-8s %-10s\n" \
         "$(printf '─%.0s' {1..22})" \
         "$(printf '─%.0s' {1..10})" \
         "$(printf '─%.0s' {1..20})" \
+        "$(printf '─%.0s' {1..4})" \
         "$(printf '─%.0s' {1..10})" \
         "$(printf '─%.0s' {1..8})" \
         "$(printf '─%.0s' {1..8})" \
@@ -52,10 +53,11 @@ show_table() {
         "$(printf '─%.0s' {1..10})"
 
     while IFS= read -r line; do
-        local run_id approach benchmark sha recall precision llm readability composite
+        local run_id approach benchmark rep sha recall precision llm readability composite
         run_id=$(echo "${line}" | jq -r '.run_id')
         approach=$(echo "${line}" | jq -r '.approach // "skill"')
         benchmark=$(echo "${line}" | jq -r '.benchmark_id')
+        rep=$(echo "${line}" | jq -r '.rep // 1')
         sha=$(echo "${line}" | jq -r '.git_sha' | head -c 8)
         recall=$(echo "${line}" | jq -r '.pattern_matching.recall.weighted')
         precision=$(echo "${line}" | jq -r '.pattern_matching.precision.ratio')
@@ -67,8 +69,8 @@ show_table() {
         run_id="${run_id:0:22}"
         benchmark="${benchmark:0:20}"
 
-        printf "%-22s %-10s %-20s %-10s %-8s %-8s %-8s %-8s " \
-            "${run_id}" "${approach}" "${benchmark}" "${sha}" "${recall}" "${precision}" "${llm}" "${readability}"
+        printf "%-22s %-10s %-20s %-4s %-10s %-8s %-8s %-8s %-8s " \
+            "${run_id}" "${approach}" "${benchmark}" "${rep}" "${sha}" "${recall}" "${precision}" "${llm}" "${readability}"
         color_score "${composite}"
     done
 }
@@ -130,6 +132,27 @@ show_aggregate() {
     color_score "${avg_composite}"
 }
 
+# Average the repetitions of the most recently scored run of one benchmark. When
+# a repetition was scored twice, its later score counts.
+# Args: $1 = benchmark ID, stdin = one approach's JSONL lines
+# Outputs: one score object, or nothing when there are no lines
+latest_run_mean() {
+    jq -sc --arg id "$1" '
+        def mean: if length == 0 then null else add / length * 100 | round / 100 end;
+        map(select(.benchmark_id == $id))
+        | if length == 0 then empty else . end
+        | .[-1].run_id as $run
+        | map(select(.run_id == $run)) | group_by(.rep // 1) | map(.[-1])
+        | {
+            pattern_matching: {
+                recall: {weighted: (map(.pattern_matching.recall.weighted) | mean)},
+                precision: {ratio: (map(.pattern_matching.precision.ratio) | mean)}
+            },
+            readability: {mean: (map(.readability | select((.count // 0) > 0) | .mean) | mean)},
+            composite_score: (map(.composite_score) | mean)
+        }'
+}
+
 # Compare skill vs baseline approaches side by side
 compare_approaches() {
     local history_data="$1"
@@ -163,10 +186,9 @@ compare_approaches() {
     while IFS= read -r bid; do
         [[ -z "${bid}" ]] && continue
 
-        # Get the most recent score for each approach
         local skill_line baseline_line
-        skill_line=$(echo "${skill_data}" | jq -c "select(.benchmark_id == \"${bid}\")" | tail -1)
-        baseline_line=$(echo "${baseline_data}" | jq -c "select(.benchmark_id == \"${bid}\")" | tail -1)
+        skill_line=$(echo "${skill_data}" | latest_run_mean "${bid}")
+        baseline_line=$(echo "${baseline_data}" | latest_run_mean "${bid}")
 
         if [[ -n "${skill_line}" ]]; then
             local s_recall s_precision s_readability s_composite
