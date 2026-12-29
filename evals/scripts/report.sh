@@ -22,10 +22,18 @@ YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# Read the score history. The LLM matcher's result replaces the keyword matcher's
+# in each score that has one.
+read_history() {
+    jq -c '.pattern_matching = (.matching // .pattern_matching)' "${HISTORY_FILE}"
+}
+
 # Format a score with color: green >= 0.7, yellow >= 0.4, red < 0.4
 color_score() {
     local score="$1"
-    if (($(echo "${score} >= 0.7" | bc -l))); then
+    if [[ "${score}" == "-" ]]; then
+        echo "-"
+    elif (($(echo "${score} >= 0.7" | bc -l))); then
         echo -e "${GREEN}${score}${NC}"
     elif (($(echo "${score} >= 0.4" | bc -l))); then
         echo -e "${YELLOW}${score}${NC}"
@@ -63,7 +71,7 @@ show_table() {
         precision=$(echo "${line}" | jq -r '.pattern_matching.precision.ratio')
         llm=$(echo "${line}" | jq -r '.llm_judge.overall_quality')
         readability=$(echo "${line}" | jq -r '.readability.mean // "-"')
-        composite=$(echo "${line}" | jq -r '.composite_score')
+        composite=$(echo "${line}" | jq -r '.composite_score // "-"')
 
         # Truncate long fields
         run_id="${run_id:0:22}"
@@ -90,6 +98,7 @@ show_aggregate() {
     count=$(echo "${lines}" | wc -l | tr -d ' ')
 
     local total_composite=0
+    local composite_count=0
     local total_recall=0
     local total_precision=0
     local total_readability=0
@@ -97,10 +106,14 @@ show_aggregate() {
 
     while IFS= read -r line; do
         local c r p rd
-        c=$(echo "${line}" | jq -r '.composite_score')
+        c=$(echo "${line}" | jq -r '.composite_score // empty')
         r=$(echo "${line}" | jq -r '.pattern_matching.recall.weighted')
         p=$(echo "${line}" | jq -r '.pattern_matching.precision.ratio')
-        total_composite=$(echo "${total_composite} + ${c}" | bc)
+        # A code-review run has no composite score.
+        if [[ -n "${c}" ]]; then
+            total_composite=$(echo "${total_composite} + ${c}" | bc)
+            composite_count=$((composite_count + 1))
+        fi
         total_recall=$(echo "${total_recall} + ${r}" | bc)
         total_precision=$(echo "${total_precision} + ${p}" | bc)
         # Readability landed later than the other scores; average only the
@@ -113,8 +126,10 @@ show_aggregate() {
         fi
     done <<< "${lines}"
 
-    local avg_composite avg_recall avg_precision
-    avg_composite=$(echo "scale=2; ${total_composite} / ${count}" | bc)
+    local avg_composite="-" avg_recall avg_precision
+    if [[ ${composite_count} -gt 0 ]]; then
+        avg_composite=$(echo "scale=2; ${total_composite} / ${composite_count}" | bc)
+    fi
     avg_recall=$(echo "scale=2; ${total_recall} / ${count}" | bc)
     avg_precision=$(echo "scale=2; ${total_precision} / ${count}" | bc)
 
@@ -293,20 +308,20 @@ compare_shas() {
     echo ""
 
     echo -e "${BOLD}SHA: ${sha1:0:8}${NC}"
-    grep "\"git_sha\":\"${sha1}" "${HISTORY_FILE}" 2> /dev/null | show_table
+    read_history | grep "\"git_sha\":\"${sha1}" | show_table
 
     local lines1
-    lines1=$(grep "\"git_sha\":\"${sha1}" "${HISTORY_FILE}" 2> /dev/null || true)
+    lines1=$(read_history | grep "\"git_sha\":\"${sha1}" || true)
     if [[ -n "${lines1}" ]]; then
         echo "${lines1}" | show_aggregate
     fi
 
     echo ""
     echo -e "${BOLD}SHA: ${sha2:0:8}${NC}"
-    grep "\"git_sha\":\"${sha2}" "${HISTORY_FILE}" 2> /dev/null | show_table
+    read_history | grep "\"git_sha\":\"${sha2}" | show_table
 
     local lines2
-    lines2=$(grep "\"git_sha\":\"${sha2}" "${HISTORY_FILE}" 2> /dev/null || true)
+    lines2=$(read_history | grep "\"git_sha\":\"${sha2}" || true)
     if [[ -n "${lines2}" ]]; then
         echo "${lines2}" | show_aggregate
     fi
@@ -368,13 +383,13 @@ main() {
     # Apply benchmark filter
     local history_data
     if [[ -n "${benchmark_filter}" ]]; then
-        history_data=$(grep "\"benchmark_id\":\"${benchmark_filter}\"" "${HISTORY_FILE}" 2> /dev/null || true)
+        history_data=$(read_history | grep "\"benchmark_id\":\"${benchmark_filter}\"" || true)
         if [[ -z "${history_data}" ]]; then
             echo "No scores found for benchmark: ${benchmark_filter}"
             exit 0
         fi
     else
-        history_data=$(cat "${HISTORY_FILE}")
+        history_data=$(read_history)
     fi
 
     case "${mode}" in

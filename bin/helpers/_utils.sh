@@ -134,6 +134,7 @@ collect_python_files() {
         skills/review-code/scripts/helpers/*.py
         skills/review-code/scripts/session-hooks/*.py
         evals/scripts/*.py
+        evals/scripts/helpers/*.py
     )
 
     python_files=()
