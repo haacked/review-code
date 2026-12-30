@@ -5,43 +5,56 @@
 # Usage:
 #   score-eval.sh <run-id>                 Score all benchmarks in a run
 #   score-eval.sh <run-id> <benchmark-id>  Score a specific benchmark
-#   score-eval.sh <run-id> --no-llm        Skip LLM judges (pattern matching only)
 #
-# Compares review output to answer keys using three tiers:
-# 1. Automated pattern matching (recall, precision, severity accuracy)
+# Options:
+#   --matcher-model <model>  Model that matches findings (default: the one in
+#                            helpers/model_call.py)
+#   --no-judges              Skip tiers 2 and 3
+#   --no-llm                 Make no model call: keyword matching only
+#
+# Turns each review into findings.json (normalize-findings.py), and compares the
+# findings to the answer key:
+# 1. match-findings.py, one LLM call per review, writes match.json. `matching` in
+#    the score comes from it. Keyword matching is a free diagnostic next to it:
+#    `matcher_disagreements` lists where the two differ.
 # 2. LLM-as-judge scoring (actionability, specificity, signal-to-noise)
 # 3. LLM readability judge (cold-reader score per finding, no answer key)
 #
+# Tiers 2 and 3 read review-code's own format, so a code-review run skips them
+# and has no composite score.
+#
 # Scores each repetition in <benchmark-id>/rep-<k>/, writes score.json next to its
-# review, and appends the score to evals/history/scores.jsonl. A repetition that
-# the manifest lists but that has no review fails the command. A run from before
-# repetitions keeps its one review in <benchmark-id>/, and scores as rep 1.
+# review, and appends the score to evals/history/scores.jsonl. With the matcher
+# on, vote-scores.py then writes <benchmark-id>/score.json, the majority vote over
+# the repetitions. A repetition that has no review, or whose findings cannot be
+# read or matched, is reported, gets no score, and fails the command. A run from
+# before repetitions keeps its one review in <benchmark-id>/, scores as rep 1, and
+# has no vote.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EVALS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="$(cd "${EVALS_DIR}/.." && pwd)"
 RESULTS_DIR="${EVALS_DIR}/results"
 HISTORY_FILE="${EVALS_DIR}/history/scores.jsonl"
-PARSE_FINDINGS="${REPO_ROOT}/skills/review-code/scripts/parse-review-findings.sh"
 
 source "${SCRIPT_DIR}/helpers/eval-helpers.sh"
 
-# Tier 1: Automated pattern matching
-# Args: $1 = review file path, $2 = answer key path
-# Outputs: JSON score object on stdout
+# Keyword matching
+# Args: $1 = findings.json path, $2 = answer key path
+# Outputs: JSON score object on stdout. clean_area_violations is null when the
+#          findings name no agent.
 score_pattern_matching() {
-    local review_file="$1"
+    local findings_file="$1"
     local answer_key="$2"
 
-    # Parse findings from the review
+    # The match helpers read an unknown line as 0.
     local parsed_findings
-    parsed_findings=$("${PARSE_FINDINGS}" "${review_file}" 2> /dev/null || echo "[]")
+    parsed_findings=$(jq '[.findings[] | {agent, file, line: (.line // 0), description: .text}]' "${findings_file}") || return 1
 
     # Pre-extract arrays as JSONL (one jq call each instead of per-iteration indexing)
     local parsed_jsonl expected_jsonl traps_jsonl clean_areas_jsonl
-    parsed_jsonl=$(echo "${parsed_findings}" | jq -c '.[]' 2> /dev/null || true)
+    parsed_jsonl=$(echo "${parsed_findings}" | jq -c '.[]')
     expected_jsonl=$(jq -c '.expected_findings[]' "${answer_key}" 2> /dev/null || true)
     traps_jsonl=$(jq -c '.false_positive_traps[]' "${answer_key}" 2> /dev/null || true)
     clean_areas_jsonl=$(jq -r '.clean_areas[]' "${answer_key}" 2> /dev/null || true)
@@ -150,6 +163,10 @@ score_pattern_matching() {
         done <<< "${clean_areas_jsonl}"
     done <<< "${parsed_jsonl}"
 
+    if [[ $(jq 'length > 0 and all(.[]; .agent == null)' <<< "${parsed_findings}") == "true" ]]; then
+        clean_violations="null"
+    fi
+
     # Output score JSON
     jq -n \
         --arg recall "${recall_weighted}" \
@@ -159,7 +176,7 @@ score_pattern_matching() {
         --arg fp "${false_positives}" \
         --argjson traps "${traps_triggered}" \
         --arg precision "${precision}" \
-        --arg violations "${clean_violations}" \
+        --argjson violations "${clean_violations}" \
         '{
             recall: {
                 weighted: ($recall | tonumber),
@@ -172,8 +189,21 @@ score_pattern_matching() {
                 traps_triggered: $traps,
                 ratio: ($precision | tonumber)
             },
-            clean_area_violations: ($violations | tonumber)
+            clean_area_violations: $violations
         }'
+}
+
+# List the expected findings and traps on which the two matchers differ.
+# Args: $1 = match.json path, $2 = keyword score JSON
+# Outputs: JSON array on stdout
+list_disagreements() {
+    jq --argjson keyword "$2" '
+        def differences($kind; $ids): map(
+            {kind: $kind, id, keyword: (.id as $id | $ids | index($id) != null), matcher: (.findings != []), reason}
+            | select(.keyword != .matcher)
+        );
+        (.expected_findings | differences("expected"; $keyword.recall.findings_caught))
+        + (.false_positive_traps | differences("trap"; $keyword.precision.traps_triggered))' "$1"
 }
 
 # Tier 2: LLM-as-judge scoring
@@ -218,7 +248,7 @@ PROMPT
     judge_result=$(env -u CLAUDECODE claude -p "${prompt}" \
         --output-format json \
         --max-budget-usd 0.50 \
-        2> /dev/null || echo '{"result":""}')
+        < /dev/null 2> /dev/null || echo '{"result":""}')
 
     # --output-format json wraps the model's text in an envelope; the scores
     # are in the .result string (possibly fenced despite instructions).
@@ -276,7 +306,7 @@ PROMPT
     judge_result=$(env -u CLAUDECODE claude -p "${prompt}" \
         --output-format json \
         --max-budget-usd 0.50 \
-        2> /dev/null || echo '{"result":""}')
+        < /dev/null 2> /dev/null || echo '{"result":""}')
 
     # --output-format json wraps the model's text in an envelope; the scores
     # are in the .result string (possibly fenced despite instructions).
@@ -290,8 +320,8 @@ PROMPT
         || echo '{"findings":[],"mean":0,"count":0,"notes":"readability judge failed"}'
 }
 
-# Compute composite score from pattern matching and LLM judge results
-# Args: $1 = pattern matching JSON, $2 = LLM judge JSON
+# Compute composite score from the matching and LLM judge results
+# Args: $1 = matching JSON from the LLM or the keyword matcher, $2 = LLM judge JSON
 # Outputs: composite score (float) on stdout
 compute_composite() {
     local pattern="$1"
@@ -321,12 +351,20 @@ review_dirs() {
 
 # Score one repetition of a benchmark
 # Args: $1 = run ID, $2 = benchmark ID, $3 = directory that holds review.md,
-#       $4 = skip LLM (true/false)
+#       $4 = make no model call (true/false), $5 = skip the judges (true/false)
+# Uses: MATCHER_ARGS
+# The caller runs this function in an `if`, which turns set -e off inside it.
+# Every step needs its own check.
 score_review() {
     local run_id="$1"
     local benchmark_id="$2"
     local result_dir="$3"
-    local skip_llm="${4:-false}"
+    local skip_llm="$4"
+    local skip_judges="$5"
+
+    # Results of an earlier run must not outlive a failure of this one. The
+    # *-call.json files stay: each one names the exact input it answers.
+    rm -f "${result_dir}"/{findings,match,score}.json
 
     local review_file="${result_dir}/review.md"
     local rep=1
@@ -347,28 +385,47 @@ score_review() {
         return 1
     fi
 
+    local manifest="${RESULTS_DIR}/${run_id}/manifest.json" approach
+    approach=$(jq -r '.approach // "skill"' "${manifest}" 2> /dev/null) || approach="skill"
+    [[ "${approach}" != "code-review" ]] || skip_judges=true
+
+    local normalize_args=(--approach "${approach}" "${MATCHER_ARGS[@]}")
+    [[ "${skip_llm}" != "true" ]] || normalize_args+=(--no-llm)
+    "${SCRIPT_DIR}/normalize-findings.py" "${result_dir}" "${normalize_args[@]}" || return 1
+
     echo "  Scoring pattern matching…"
     local pattern_score
-    pattern_score=$(score_pattern_matching "${review_file}" "${answer_key}")
+    pattern_score=$(score_pattern_matching "${result_dir}/findings.json" "${answer_key}") || return 1
+
+    local matching="null" disagreements="null" unmatched="null"
+    if [[ "${skip_llm}" != "true" ]]; then
+        echo "  Matching findings…"
+        "${SCRIPT_DIR}/match-findings.py" "${result_dir}" --answer-key "${answer_key}" "${MATCHER_ARGS[@]}" || return 1
+        matching=$(jq '{model, models, cost_usd, recall, precision}' "${result_dir}/match.json") || return 1
+        disagreements=$(list_disagreements "${result_dir}/match.json" "${pattern_score}") || return 1
+        unmatched=$(jq '.unmatched_findings | length' "${result_dir}/match.json") || return 1
+    fi
 
     local llm_score='{"actionability":0,"specificity":0,"signal_to_noise":0,"overall_quality":0,"notes":"skipped"}'
     local readability_score='{"findings":[],"mean":0,"count":0,"notes":"skipped"}'
-    if [[ "${skip_llm}" != "true" ]]; then
+    if [[ "${skip_judges}" != "true" ]]; then
         echo "  Running LLM judge…"
         llm_score=$(score_llm_judge "${review_file}" "${answer_key}")
         echo "  Running readability judge…"
         readability_score=$(score_readability "${review_file}")
     fi
 
-    local composite
-    composite=$(compute_composite "${pattern_score}" "${llm_score}")
+    local composite="null"
+    if [[ "${approach}" != "code-review" ]]; then
+        local scored="${matching}"
+        [[ "${scored}" != "null" ]] || scored="${pattern_score}"
+        composite=$(compute_composite "${scored}" "${llm_score}") || return 1
+    fi
 
     # Get run metadata
-    local manifest="${RESULTS_DIR}/${run_id}/manifest.json"
-    local git_sha timestamp approach
+    local git_sha timestamp
     git_sha=$(jq -r '.git_sha' "${manifest}" 2> /dev/null || echo "unknown")
     timestamp=$(jq -r '.timestamp' "${manifest}" 2> /dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
-    approach=$(jq -r '.approach // "skill"' "${manifest}" 2> /dev/null)
 
     # Build final score
     local score
@@ -379,6 +436,10 @@ score_review() {
         --argjson rep "${rep}" \
         --arg git_sha "${git_sha}" \
         --arg timestamp "${timestamp}" \
+        --slurpfile normalized "${result_dir}/findings.json" \
+        --argjson unmatched "${unmatched}" \
+        --argjson matching "${matching}" \
+        --argjson disagreements "${disagreements}" \
         --argjson pattern "${pattern_score}" \
         --argjson llm "${llm_score}" \
         --argjson readability "${readability_score}" \
@@ -390,11 +451,18 @@ score_review() {
             rep: $rep,
             git_sha: $git_sha,
             timestamp: $timestamp,
+            findings: ($normalized[0] | {
+                source, fallback, total: (.findings | length),
+                important: (.findings | map(select(.severity == "important")) | length),
+                without_severity, unmatched: $unmatched
+            }),
+            matching: $matching,
+            matcher_disagreements: $disagreements,
             pattern_matching: $pattern,
             llm_judge: $llm,
             readability: $readability,
-            composite_score: ($composite | tonumber)
-        }')
+            composite_score: ($composite | fromjson)
+        }') || return 1
 
     # Save individual score
     echo "${score}" | jq '.' > "${result_dir}/score.json"
@@ -415,7 +483,10 @@ main() {
         fi
     done
 
-    local run_id="" benchmark_id="" skip_llm=false
+    local run_id="" benchmark_id="" skip_llm=false skip_judges=false
+    MATCHER_ARGS=()
+
+    local usage="Usage: score-eval.sh <run-id> [benchmark-id] [--matcher-model <model>] [--no-judges] [--no-llm]"
 
     # Parse arguments
     local positional=()
@@ -423,10 +494,19 @@ main() {
         case "$1" in
             --no-llm)
                 skip_llm=true
+                skip_judges=true
                 shift
                 ;;
+            --no-judges)
+                skip_judges=true
+                shift
+                ;;
+            --matcher-model)
+                MATCHER_ARGS=(--model "${2:?--matcher-model requires a value}")
+                shift 2
+                ;;
             -h | --help)
-                echo "Usage: score-eval.sh <run-id> [benchmark-id] [--no-llm]"
+                echo "${usage}"
                 exit 0
                 ;;
             *)
@@ -437,7 +517,7 @@ main() {
     done
 
     if [[ ${#positional[@]} -lt 1 ]]; then
-        echo "Usage: score-eval.sh <run-id> [benchmark-id] [--no-llm]" >&2
+        echo "${usage}" >&2
         exit 1
     fi
 
@@ -447,13 +527,6 @@ main() {
     local run_dir="${RESULTS_DIR}/${run_id}"
     if [[ ! -d "${run_dir}" ]]; then
         echo "Error: run directory not found: ${run_dir}" >&2
-        exit 1
-    fi
-
-    # The parser reads review-code's findings only. It finds nothing in a
-    # /code-review report, which would score as zero recall.
-    if [[ "$(jq -r '.approach // ""' "${run_dir}/manifest.json" 2> /dev/null)" == "code-review" ]]; then
-        echo "Error: ${run_id} is a code-review run, and score-eval.sh can't parse its findings yet" >&2
         exit 1
     fi
 
@@ -487,19 +560,27 @@ main() {
     local count=0
     local failed=0
 
-    local id dir score
+    local id dir score bench_dir
     for id in "${benchmarks[@]}"; do
+        rm -f "${run_dir}/${id}/score.json"
         while IFS= read -r dir; do
             echo "Scoring: ${dir#"${run_dir}/"}"
-            if score_review "${run_id}" "${id}" "${dir}" "${skip_llm}"; then
-                score=$(jq -r '.composite_score' "${dir}/score.json")
-                total_composite=$(echo "${total_composite} + ${score}" | bc)
-                count=$((count + 1))
+            if score_review "${run_id}" "${id}" "${dir}" "${skip_llm}" "${skip_judges}"; then
+                score=$(jq -r '.composite_score // empty' "${dir}/score.json")
+                if [[ -n "${score}" ]]; then
+                    total_composite=$(echo "${total_composite} + ${score}" | bc)
+                    count=$((count + 1))
+                fi
             else
                 failed=$((failed + 1))
             fi
             echo ""
         done < <(review_dirs "${run_dir}/${id}" "${reps}")
+        [[ -n "${reps}" ]] || continue
+        # The loop above already reported a fixture that is not in the registry.
+        if [[ "${skip_llm}" != "true" ]] && bench_dir=$(resolve_benchmark_dir "${id}" 2> /dev/null); then
+            "${SCRIPT_DIR}/vote-scores.py" "${run_dir}/${id}" --reps "${reps}" --answer-key "${bench_dir}/answer-key.json"
+        fi
     done
 
     if [[ ${count} -gt 0 ]]; then
