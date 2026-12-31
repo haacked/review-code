@@ -277,10 +277,16 @@ fixture_score() {
     make_run run-b code-review 1
     write_code_review "$HARNESS/$REPS_DIR/rep-1" "!E1" "!T1" "other" "!another"
     echo '{"total_cost_usd": 0.5, "duration_ms": 61000}' > "$HARNESS/$REPS_DIR/rep-1/envelope.json"
+    # The envelope's duration leaves out part of a review with background agents.
     score_with_matcher run-b
     [ "$status" -eq 0 ]
     local score="$HARNESS/$REPS_DIR/rep-1/score.json"
-    jq -e '.review == {cost_usd: 0.5, duration_ms: 61000}
+    jq -e '.review == {cost_usd: 0.5, duration_ms: null}' "$score"
+
+    echo '{"wall_ms": 95000}' > "$HARNESS/$REPS_DIR/rep-1/timing.json"
+    score_with_matcher run-b
+    [ "$status" -eq 0 ]
+    jq -e '.review == {cost_usd: 0.5, duration_ms: 95000}
         and .matching.noise == {important: 2, minor: 1}
         and (.matching.expected_findings | length) == 5 and .matching.expected_findings[0].area == "correctness"
         and .matching.trap_count > 0

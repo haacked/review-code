@@ -39,7 +39,9 @@
 # review ends. Each approach writes evals/results/<run-id>/, which holds
 # manifest.json and one <benchmark-id>/rep-<k>/ per review:
 #   envelope.json      What `claude --output-format json` printed: cost,
-#                      duration, session id, and the final message
+#                      session id, and the final message. Its duration_ms leaves
+#                      out part of a review that ran background agents.
+#   timing.json        How long the review took from start to finish
 #   review.md          The review. Absent when the review failed.
 #   claude-stderr.txt
 #   transcripts/       Claude Code's session files, subagents included
@@ -292,12 +294,13 @@ run_claude() {
 
     # review-code checks out its own worktree of the repo, and git-lfs would ask
     # the local origin for files it does not have.
-    local claude_exit=0
+    local claude_exit=0 started=${SECONDS}
     (
         cd "${work_dir}/repo" && exec env "${env_args[@]}" "$@" GIT_LFS_SKIP_SMUDGE=1 \
             claude -p "${prompt}" --model "${MODEL}" --output-format json \
             --dangerously-skip-permissions "${budget_args[@]}"
     ) < /dev/null > "${rep_dir}/envelope.json" 2> "${rep_dir}/claude-stderr.txt" || claude_exit=$?
+    echo "{\"wall_ms\": $(((SECONDS - started) * 1000))}" > "${rep_dir}/timing.json"
 
     # A CLI that does not know a slash command exits 0 without running a model.
     if [[ ${claude_exit} -ne 0 ]] \
@@ -503,7 +506,7 @@ run_benchmark() {
             rep_dir="${RESULTS_DIR}/${run_ids[${approach}]}/${id}/rep-${rep}"
             echo "  ${approach}, rep ${rep} of ${REPS}…"
             if make_scratch_dir && ACTIVE_REP_DIR="${rep_dir}" && run_rep "${bench_dir}" "${approach}" "${rep_dir}" "${SCRATCH_DIR}" "${pr_origin}"; then
-                jq -r '"    $\((.total_cost_usd // 0) * 100 | round / 100), \((.duration_ms // 0) / 1000 | round) s"' "${rep_dir}/envelope.json"
+                jq -r --slurpfile timing "${rep_dir}/timing.json" '"    $\((.total_cost_usd // 0) * 100 | round / 100), \($timing[0].wall_ms / 1000) s"' "${rep_dir}/envelope.json"
             else
                 failed["${approach}"]=$((failed["${approach}"] + 1))
             fi

@@ -73,6 +73,15 @@ teardown() {
     refute cmp -s "$RESULTS/$RUN_ID/breaking-changes/rep-1/review.md" "$RESULTS/$RUN_ID/breaking-changes/rep-2/review.md"
 }
 
+@test "run-eval: records how long a review took, whatever its envelope says" {
+    STUB_SLEEP=2 run_eval --benchmark breaking-changes --approach skill --reps 1
+    [ "$status" -eq 0 ]
+    local dir="$RESULTS/$RUN_ID/breaking-changes/rep-1"
+    jq -e '.duration_ms == 61000' "$dir/envelope.json"
+    jq -e '.wall_ms >= 1000 and .wall_ms < 61000' "$dir/timing.json"
+    refute grep -qF ", 61 s" <<< "$output"
+}
+
 @test "run-eval: runs three repetitions by default and says how many reviews that is" {
     run_eval --benchmark breaking-changes --approach code-review
     [ "$status" -eq 0 ]

@@ -441,7 +441,10 @@ score_review() {
 
     local cost='{"cost_usd": null, "duration_ms": null}'
     if [[ -f "${result_dir}/envelope.json" ]]; then
-        cost=$(jq '{cost_usd: .total_cost_usd, duration_ms}' "${result_dir}/envelope.json") || return 1
+        cost=$(jq '{cost_usd: .total_cost_usd, duration_ms: null}' "${result_dir}/envelope.json") || return 1
+    fi
+    if [[ -f "${result_dir}/timing.json" ]]; then
+        cost=$(jq --argjson review "${cost}" '$review + {duration_ms: .wall_ms}' "${result_dir}/timing.json") || return 1
     fi
 
     # Build final score

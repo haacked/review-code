@@ -56,7 +56,7 @@ The two primary metrics decide whether a change helps. The rest are exploratory:
 | Healthy noise, minor | `healthy` | `minor` findings per review that match no known real issue |
 | Unmatched findings | `bug` | Findings per review that match no expected finding and no known issue |
 | Trap hits | with traps | Known-wrong claims per review that the reviewer made |
-| Cost, Duration | all | Per review |
+| Cost, Duration | all | Per review. Duration is start to finish, and left out when a run has no `timing.json` |
 
 Every fixture counts the same, however many findings its key has. A finding that hits a trap and matches no expected finding is a trap hit, and it also counts as noise.
 

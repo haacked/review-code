@@ -86,6 +86,7 @@ case "${prompt}" in
     *) result="stub baseline ${n}" ;;
 esac
 
+sleep "${STUB_SLEEP:-0}"
 error=false
 [[ "${STUB_FAIL_CALL:-}" != "${n}" ]] || error=true
 echo "a warning on stderr" >&2
