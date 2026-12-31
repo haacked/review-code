@@ -6,6 +6,9 @@
   "frameworks": ["kubernetes"],
   "areas": ["infra-config"],
   "difficulty": "medium",
+  "kind": "bug",
+  "origin": "crafted",
+  "split": "tune",
   "expected_finding_count": 2,
   "false_positive_trap_count": 1
 }

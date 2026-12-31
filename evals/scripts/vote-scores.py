@@ -23,11 +23,8 @@ from typing import Any
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).parent / "helpers"))
 
+from metrics import majority  # noqa: E402
 from model_call import write_json  # noqa: E402
-
-
-def majority(votes: int, voters: int) -> bool | None:
-    return votes * 2 > voters if voters else None
 
 
 def vote(

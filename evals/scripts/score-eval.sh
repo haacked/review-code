@@ -30,6 +30,10 @@
 # read or matched, is reported, gets no score, and fails the command. A run from
 # before repetitions keeps its one review in <benchmark-id>/, scores as rep 1, and
 # has no vote.
+#
+# Reads the answer keys in the fixture root that the run's manifest names. What
+# the scripts print about held-out fixtures goes to held-out-scoring.log in the run
+# directory. The history leaves out held-out fixtures and healthy ones.
 
 set -euo pipefail
 
@@ -352,7 +356,7 @@ review_dirs() {
 # Score one repetition of a benchmark
 # Args: $1 = run ID, $2 = benchmark ID, $3 = directory that holds review.md,
 #       $4 = make no model call (true/false), $5 = skip the judges (true/false)
-# Uses: MATCHER_ARGS
+# Uses: MATCHER_ARGS, and the caller's is_tune
 # The caller runs this function in an `if`, which turns set -e off inside it.
 # Every step needs its own check.
 score_review() {
@@ -401,7 +405,11 @@ score_review() {
     if [[ "${skip_llm}" != "true" ]]; then
         echo "  Matching findings…"
         "${SCRIPT_DIR}/match-findings.py" "${result_dir}" --answer-key "${answer_key}" "${MATCHER_ARGS[@]}" || return 1
-        matching=$(jq '{model, models, cost_usd, recall, precision}' "${result_dir}/match.json") || return 1
+        matching=$(jq '{
+            model, models, scorer_sha256, answer_key_sha256, cost_usd, recall, precision, noise,
+            expected_findings: (.expected_findings | map({id, area})),
+            trap_count: (.false_positive_traps | length)
+        }' "${result_dir}/match.json") || return 1
         disagreements=$(list_disagreements "${result_dir}/match.json" "${pattern_score}") || return 1
         unmatched=$(jq '.unmatched_findings | length' "${result_dir}/match.json") || return 1
     fi
@@ -415,8 +423,12 @@ score_review() {
         readability_score=$(score_readability "${review_file}")
     fi
 
+    # A healthy fixture has no recall to put in a composite or in the history.
+    local has_recall
+    has_recall=$(jq '.expected_findings != []' "${answer_key}") || return 1
+
     local composite="null"
-    if [[ "${approach}" != "code-review" ]]; then
+    if [[ "${approach}" != "code-review" && "${has_recall}" == "true" ]]; then
         local scored="${matching}"
         [[ "${scored}" != "null" ]] || scored="${pattern_score}"
         composite=$(compute_composite "${scored}" "${llm_score}") || return 1
@@ -427,6 +439,14 @@ score_review() {
     git_sha=$(jq -r '.git_sha' "${manifest}" 2> /dev/null || echo "unknown")
     timestamp=$(jq -r '.timestamp' "${manifest}" 2> /dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
 
+    local cost='{"cost_usd": null, "duration_ms": null}'
+    if [[ -f "${result_dir}/envelope.json" ]]; then
+        cost=$(jq '{cost_usd: .total_cost_usd, duration_ms: null}' "${result_dir}/envelope.json") || return 1
+    fi
+    if [[ -f "${result_dir}/timing.json" ]]; then
+        cost=$(jq --argjson review "${cost}" '$review + {duration_ms: .wall_ms}' "${result_dir}/timing.json") || return 1
+    fi
+
     # Build final score
     local score
     score=$(jq -n \
@@ -436,6 +456,7 @@ score_review() {
         --argjson rep "${rep}" \
         --arg git_sha "${git_sha}" \
         --arg timestamp "${timestamp}" \
+        --argjson review "${cost}" \
         --slurpfile normalized "${result_dir}/findings.json" \
         --argjson unmatched "${unmatched}" \
         --argjson matching "${matching}" \
@@ -451,10 +472,11 @@ score_review() {
             rep: $rep,
             git_sha: $git_sha,
             timestamp: $timestamp,
+            review: $review,
             findings: ($normalized[0] | {
                 source, fallback, total: (.findings | length),
                 important: (.findings | map(select(.severity == "important")) | length),
-                without_severity, unmatched: $unmatched
+                extraction_models: (.models // []), without_severity, unmatched: $unmatched
             }),
             matching: $matching,
             matcher_disagreements: $disagreements,
@@ -467,11 +489,43 @@ score_review() {
     # Save individual score
     echo "${score}" | jq '.' > "${result_dir}/score.json"
 
-    # Append to history
-    echo "${score}" | jq -c '.' >> "${HISTORY_FILE}"
+    # report.sh prints the ids in the history.
+    if [[ "${has_recall}" == "true" && "${is_tune}" == "true" ]]; then
+        echo "${score}" | jq -c '.' >> "${HISTORY_FILE}"
+    fi
 
     echo "  Composite score: ${composite}"
     echo "${score}"
+}
+
+# Score every repetition of one fixture, and vote over them.
+# Args: $1 = run ID, $2 = benchmark ID, $3 = the manifest's reps or empty,
+#       $4 = make no model call (true/false), $5 = skip the judges (true/false)
+# Adds to: total_composite, count, and failed
+score_fixture() {
+    local run_id="$1" id="$2" reps="$3" skip_llm="$4" skip_judges="$5"
+    local run_dir="${RESULTS_DIR}/$1" dir score bench_dir is_tune=false
+    ! is_tune_fixture "${id}" || is_tune=true
+    rm -f "${run_dir}/${id}/score.json"
+    while IFS= read -r dir; do
+        echo "Scoring: ${dir#"${run_dir}/"}"
+        if score_review "${run_id}" "${id}" "${dir}" "${skip_llm}" "${skip_judges}"; then
+            score=$(jq -r '.composite_score // empty' "${dir}/score.json")
+            if [[ -n "${score}" && "${is_tune}" == "true" ]]; then
+                total_composite=$(echo "${total_composite} + ${score}" | bc)
+                count=$((count + 1))
+            fi
+        else
+            failed=$((failed + 1))
+        fi
+        echo ""
+    done < <(review_dirs "${run_dir}/${id}" "${reps}")
+    [[ -n "${reps}" ]] || return 0
+    # The loop above already reported a fixture that is not in the registry.
+    if [[ "${skip_llm}" != "true" ]] && bench_dir=$(resolve_benchmark_dir "${id}" 2> /dev/null); then
+        "${SCRIPT_DIR}/vote-scores.py" "${run_dir}/${id}" --reps "${reps}" --answer-key "${bench_dir}/answer-key.json" \
+            || failed=$((failed + 1))
+    fi
 }
 
 main() {
@@ -530,6 +584,10 @@ main() {
         exit 1
     fi
 
+    local root
+    root=$(jq -r '.fixtures_root // empty' "${run_dir}/manifest.json" 2> /dev/null || true)
+    [[ -z "${root}" ]] || use_fixture_root "${root}"
+
     # Collect benchmarks to score
     local benchmarks=() reps
     reps=$(jq -r '.reps // empty' "${run_dir}/manifest.json" 2> /dev/null || true)
@@ -560,27 +618,11 @@ main() {
     local count=0
     local failed=0
 
-    local id dir score bench_dir
+    local id hidden_log="${run_dir}/held-out-scoring.log"
+    rm -f "${hidden_log}"
     for id in "${benchmarks[@]}"; do
-        rm -f "${run_dir}/${id}/score.json"
-        while IFS= read -r dir; do
-            echo "Scoring: ${dir#"${run_dir}/"}"
-            if score_review "${run_id}" "${id}" "${dir}" "${skip_llm}" "${skip_judges}"; then
-                score=$(jq -r '.composite_score // empty' "${dir}/score.json")
-                if [[ -n "${score}" ]]; then
-                    total_composite=$(echo "${total_composite} + ${score}" | bc)
-                    count=$((count + 1))
-                fi
-            else
-                failed=$((failed + 1))
-            fi
-            echo ""
-        done < <(review_dirs "${run_dir}/${id}" "${reps}")
-        [[ -n "${reps}" ]] || continue
-        # The loop above already reported a fixture that is not in the registry.
-        if [[ "${skip_llm}" != "true" ]] && bench_dir=$(resolve_benchmark_dir "${id}" 2> /dev/null); then
-            "${SCRIPT_DIR}/vote-scores.py" "${run_dir}/${id}" --reps "${reps}" --answer-key "${bench_dir}/answer-key.json"
-        fi
+        run_for_fixture "${id}" "${hidden_log}" "Scoring" \
+            score_fixture "${run_id}" "${id}" "${reps}" "${skip_llm}" "${skip_judges}"
     done
 
     if [[ ${count} -gt 0 ]]; then
@@ -592,6 +634,7 @@ main() {
     echo "Scores appended to: ${HISTORY_FILE}"
     if [[ ${failed} -gt 0 ]]; then
         echo "${failed} review(s) could not be scored" >&2
+        [[ ${HELD_OUT_COUNT} -eq 0 ]] || echo "${hidden_log} says what happened to the held-out ones" >&2
         exit 1
     fi
 }

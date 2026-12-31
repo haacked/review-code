@@ -220,3 +220,48 @@ setup() {
     [[ -z "$problems" ]] || echo "$problems" >&2
     [ -z "$problems" ]
 }
+
+@test "eval benchmarks: every fixture has a valid kind, origin, split, and public source_url" {
+    run "$PROJECT_ROOT/evals/scripts/helpers/fixtures.py" "$BENCHMARKS_DIR" --public --list
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [ "$(wc -l <<< "$output")" -eq "$(jq '.benchmarks | length' "$REGISTRY")" ]
+    # The checked-in fixtures were all tuned against before the split existed.
+    [ "$(cut -f3 <<< "$output" | sort -u)" = tune ]
+}
+
+@test "eval benchmarks: the fixture check names no held-out fixture" {
+    local root="$BATS_TEST_TMPDIR/root" check="$PROJECT_ROOT/evals/scripts/helpers/fixtures.py"
+    "$PROJECT_ROOT/tests/helpers/synthetic-eval.py" root "$root" --bugs 1 --hidden-bugs 2
+    run "$check" "$root"
+    [ "$status" -eq 0 ]
+    [ "$output" = "Valid: 1 tune and 2 held-out fixtures" ]
+
+    rm "$root/cases/hidden-bug-01/diff.patch"
+    mkdir "$root/cases/hidden-bug-01/diff.patch"
+    run "$check" "$root" --list
+    [ "$status" -ne 0 ]
+    [[ "$output" == "Error: a held-out fixture: "*"diff.patch cannot be read" ]]
+}
+
+@test "eval benchmarks: the fixture check reports each kind of invalid fixture" {
+    local root="$BATS_TEST_TMPDIR/root" change problem
+    while IFS='|' read -r change problem; do
+        rm -rf "$root"
+        "$PROJECT_ROOT/tests/helpers/synthetic-eval.py" root "$root" --crafted 1
+        jq "$change" "$root/cases/crafted-01/metadata.json" > "$root/new"
+        mv "$root/new" "$root/cases/crafted-01/metadata.json"
+        run "$PROJECT_ROOT/evals/scripts/helpers/fixtures.py" "$root" --public
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"$problem"* ]]
+    done << 'CASES'
+.kind = "buggy"|kind
+.kind = "healthy"|expected findings
+del(.origin)|origin
+.split = "test"|split
+.origin = "imported"|source_url
+.source_url = "https://github.com/PostHog/posthog-lookalike/pull/1"|source_url
+.source_url = "https://github.com/PostHog/posthog/pull/1/../../../other/repo/pull/2"|source_url
+.source_url = "https://example.com/github.com/PostHog/posthog/pull/1"|source_url
+CASES
+}

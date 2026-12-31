@@ -257,12 +257,17 @@ main() {
         return
     fi
 
-    local fixtures=() arg dir
+    local fixtures=() arg dir failed=0
     if [[ "$1" == "--all" ]]; then
-        local pr_org pr_repo pr_number
+        local pr_org pr_repo pr_number url
         while IFS= read -r arg; do
             dir=$(resolve_benchmark_dir "${arg}")
-            parse_benchmark_pr_url "$(jq -r '.source_url // ""' "${dir}/metadata.json")" && fixtures+=("${dir}")
+            if ! url=$(jq -r '.source_url // ""' "${dir}/metadata.json" 2> /dev/null); then
+                echo "FAIL a fixture whose metadata.json cannot be read"
+                failed=$((failed + 1))
+            elif parse_benchmark_pr_url "${url}"; then
+                fixtures+=("${dir}")
+            fi
         done < <(jq -r '.benchmarks[].id' "${REGISTRY}")
     else
         for arg in "$@"; do
@@ -270,11 +275,23 @@ main() {
         done
     fi
 
-    fetch_pr_heads "${fixtures[@]}"
+    # git names the PR that it cannot fetch, which can be a held-out one.
+    # verify_fixture reports each PR that is missing.
+    if [[ "$1" == "--all" ]]; then
+        fetch_pr_heads "${fixtures[@]}" 2> /dev/null
+    else
+        fetch_pr_heads "${fixtures[@]}"
+    fi
 
-    local failed=0
     for dir in "${fixtures[@]}"; do
-        verify_fixture "${dir}" || failed=$((failed + 1))
+        if [[ "$1" != "--all" ]] || is_tune_fixture "$(basename "${dir}")"; then
+            verify_fixture "${dir}" || failed=$((failed + 1))
+        elif verify_fixture "${dir}" > /dev/null 2>&1; then
+            echo "ok a held-out fixture"
+        else
+            echo "FAIL a held-out fixture. Name it to see why."
+            failed=$((failed + 1))
+        fi
     done
     if [[ ${failed} -gt 0 ]]; then
         echo "${failed} fixture(s) failed" >&2

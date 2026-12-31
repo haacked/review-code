@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2329  # run_for_fixture calls run_benchmark, which calls the others
 # run-eval.sh - Run review benchmarks through Claude
 #
 # Usage:
-#   run-eval.sh --benchmark <id>     Run a single benchmark
-#   run-eval.sh --all                Run all benchmarks
+#   run-eval.sh --benchmark <id>[,<id>...]
+#                                    Run the named benchmarks
+#   run-eval.sh --all                Run all benchmarks of the split
 #   run-eval.sh --category <cat>     Run all benchmarks in a category
 #   run-eval.sh --sample             Run one random benchmark
 #
 # Options:
+#   --fixtures <root>                Directory that holds registry.json and the
+#                                    fixtures (default: evals/benchmarks)
+#   --split tune|holdout|all         Fixtures to run (default: tune). Held-out
+#                                    ones run only with --all, because a run of
+#                                    one would show its result.
 #   --approach <list>                Comma-separated reviewers (default: skill)
 #                                    skill = full /review-code skill
 #                                    code-review = the bundled /code-review
@@ -32,12 +39,17 @@
 # review ends. Each approach writes evals/results/<run-id>/, which holds
 # manifest.json and one <benchmark-id>/rep-<k>/ per review:
 #   envelope.json      What `claude --output-format json` printed: cost,
-#                      duration, session id, and the final message
+#                      session id, and the final message. Its duration_ms leaves
+#                      out part of a review that ran background agents.
+#   timing.json        How long the review took from start to finish
 #   review.md          The review. Absent when the review failed.
 #   claude-stderr.txt
 #   transcripts/       Claude Code's session files, subagents included
 #   state/             review-code's review files and session artifacts
 #   changes.patch      What the reviewer changed in its repo, if anything
+#
+# Nothing printed names a held-out fixture. What the script prints about one goes
+# to held-out.log in the first approach's run directory.
 #
 # Environment:
 #   EVAL_BUDGET_USD    Per-review budget cap (default: no cap). A review killed
@@ -61,6 +73,7 @@ CODE_REVIEW_EFFORT="high"
 SKILL_FLAGS="--force"
 MODEL="claude-opus-5-5"
 REPS=3
+SPLIT="tune"
 
 source "${SCRIPT_DIR}/helpers/eval-helpers.sh"
 
@@ -80,7 +93,6 @@ remove_scratch_dirs() {
 }
 # The rep dir of the review in progress, and empty between reviews.
 ACTIVE_REP_DIR=""
-# shellcheck disable=SC2329  # the EXIT trap calls it
 clean_up() {
     [[ -z "${ACTIVE_REP_DIR}" ]] || collect_transcripts "${SCRATCH_DIR}" "${ACTIVE_REP_DIR}" || true
     remove_scratch_dirs
@@ -98,8 +110,8 @@ make_scratch_dir() {
     SCRATCH_DIR=""
     local tmp_root
     tmp_root=$(cd "${TMPDIR:-/tmp}" && pwd -P) || return 1
-    if [[ "${tmp_root}/" == "$(cd "${REPO_ROOT}" && pwd -P)/"* ]]; then
-        echo "Error: TMPDIR ${tmp_root} is inside this checkout, where a reviewer can reach the answer keys" >&2
+    if [[ "${tmp_root}/" == "$(cd "${REPO_ROOT}" && pwd -P)/"* || "${tmp_root}/" == "$(cd "${BENCHMARKS_DIR}" && pwd -P)/"* ]]; then
+        echo "Error: TMPDIR ${tmp_root} is inside this checkout or the fixture root, where a reviewer can reach the answer keys" >&2
         return 1
     fi
     SCRATCH_DIR=$(mktemp -d "${tmp_root%/}/review-eval.XXXXXX") || return 1
@@ -128,14 +140,72 @@ generate_run_id() {
     echo "${timestamp}-${sha}"
 }
 
-# List benchmark IDs, optionally filtered by category
+# Check every fixture of the root and read what the manifest and the selection
+# need.
+# Sets: ALL_IDS in registry order, and CATEGORY_OF, SPLIT_OF, and SHA256_OF, keyed
+#       by benchmark ID
+# Returns: 1 when a fixture is invalid
+declare -a ALL_IDS=()
+declare -A CATEGORY_OF=() SPLIT_OF=() SHA256_OF=()
+read_fixtures() {
+    local listing id category split sha256
+    listing=$("${SCRIPT_DIR}/helpers/fixtures.py" "${BENCHMARKS_DIR}" --list) || return 1
+    while IFS=$'\t' read -r id category split sha256; do
+        [[ -n "${id}" ]] || continue
+        ALL_IDS+=("${id}")
+        CATEGORY_OF["${id}"]="${category}"
+        SPLIT_OF["${id}"]="${split}"
+        SHA256_OF["${id}"]="${sha256}"
+    done <<< "${listing}"
+}
+
+# List the benchmark IDs of the split, optionally filtered by category.
+# Args: $1 = category or empty
 list_benchmarks() {
-    local category="${1:-}"
-    if [[ -n "${category}" ]]; then
-        jq -r --arg cat "${category}" '.benchmarks[] | select(.category == $cat) | .id' "${REGISTRY}"
-    else
-        jq -r '.benchmarks[].id' "${REGISTRY}"
-    fi
+    local id
+    for id in "${ALL_IDS[@]}"; do
+        [[ "${SPLIT}" == "all" || "${SPLIT_OF[${id}]}" == "${SPLIT}" ]] || continue
+        [[ -z "${1:-}" || "${CATEGORY_OF[${id}]}" == "$1" ]] || continue
+        echo "${id}"
+    done
+}
+
+# Split and check a comma-separated --benchmark value.
+# Args: $1 = the value
+# Sets: benchmarks
+parse_benchmarks() {
+    local id seen=","
+    IFS=',' read -r -a benchmarks <<< "$1"
+    for id in "${benchmarks[@]}"; do
+        if [[ -z "${id}" || -z "${SPLIT_OF[${id}]:-}" ]]; then
+            echo "Error: benchmark '${id}' not found in registry" >&2
+            return 1
+        fi
+        if [[ "${SPLIT_OF[${id}]}" != "tune" ]]; then
+            echo "Error: --benchmark names a held-out fixture. Held-out fixtures run only with --all." >&2
+            return 1
+        fi
+        if [[ "${seen}" == *",${id},"* ]]; then
+            echo "Error: --benchmark names ${id} twice" >&2
+            return 1
+        fi
+        seen+="${id},"
+    done
+}
+
+# Args: benchmark IDs
+# Outputs: the tune IDs, and a count of the held-out ones
+name_benchmarks() {
+    local id shown="" hidden=0
+    for id in "$@"; do
+        if [[ "${SPLIT_OF[${id}]}" == "tune" ]]; then
+            shown+="${shown:+, }${id}"
+        else
+            hidden=$((hidden + 1))
+        fi
+    done
+    [[ ${hidden} -eq 0 ]] || shown+="${shown:+ and }${hidden} held-out"
+    echo "${shown}"
 }
 
 # Args: $1 = bench dir
@@ -224,12 +294,13 @@ run_claude() {
 
     # review-code checks out its own worktree of the repo, and git-lfs would ask
     # the local origin for files it does not have.
-    local claude_exit=0
+    local claude_exit=0 started=${SECONDS}
     (
         cd "${work_dir}/repo" && exec env "${env_args[@]}" "$@" GIT_LFS_SKIP_SMUDGE=1 \
             claude -p "${prompt}" --model "${MODEL}" --output-format json \
             --dangerously-skip-permissions "${budget_args[@]}"
     ) < /dev/null > "${rep_dir}/envelope.json" 2> "${rep_dir}/claude-stderr.txt" || claude_exit=$?
+    echo "{\"wall_ms\": $(((SECONDS - started) * 1000))}" > "${rep_dir}/timing.json"
 
     # A CLI that does not know a slash command exits 0 without running a model.
     if [[ ${claude_exit} -ne 0 ]] \
@@ -353,6 +424,11 @@ write_manifest() {
     done | jq -s 'add // [] | unique')
     session_effort="${CLAUDE_CODE_EFFORT_LEVEL:-$(jq -r '.effortLevel // ""' "${CLAUDE_CONFIG}/settings.json" 2> /dev/null || true)}"
 
+    local id fixture_hashes
+    fixture_hashes=$(for id in "$@"; do
+        jq -n --arg id "${id}" --arg sha256 "${SHA256_OF[${id}]}" '{($id): $sha256}'
+    done | jq -s 'add')
+
     # skill_install_sha256 identifies the review-code that ran. skill runs use
     # the installed copy, which can differ from the one at git_sha.
     jq -n \
@@ -365,6 +441,9 @@ write_manifest() {
         --argjson models "${models}" \
         --arg cli_version "$(claude --version 2> /dev/null || true)" \
         --argjson reps "${REPS}" \
+        --arg split "${SPLIT}" \
+        --arg fixtures_root "$(recorded_fixture_root)" \
+        --argjson fixture_sha256 "${fixture_hashes}" \
         --arg user_claude_md "$(file_hash "${CLAUDE_CONFIG}/CLAUDE.md")" \
         --arg skill_install "$(file_hash "${HOME}/.claude/skills/review-code/.install-manifest")" \
         --arg sha "$(git -C "${REPO_ROOT}" rev-parse HEAD 2> /dev/null || echo "unknown")" \
@@ -380,12 +459,14 @@ write_manifest() {
             models: $models,
             cli_version: ($cli_version | or_null),
             reps: $reps,
-            split: "tune",
+            split: $split,
+            fixtures_root: $fixtures_root,
             user_claude_md_sha256: ($user_claude_md | or_null),
             skill_install_sha256: ($skill_install | or_null),
             git_sha: $sha,
             timestamp: $timestamp,
-            benchmarks: $ARGS.positional
+            benchmarks: $ARGS.positional,
+            fixture_sha256: $fixture_sha256
         }' --args "$@" > "${run_dir}/manifest.json"
 }
 
@@ -425,13 +506,14 @@ run_benchmark() {
             rep_dir="${RESULTS_DIR}/${run_ids[${approach}]}/${id}/rep-${rep}"
             echo "  ${approach}, rep ${rep} of ${REPS}…"
             if make_scratch_dir && ACTIVE_REP_DIR="${rep_dir}" && run_rep "${bench_dir}" "${approach}" "${rep_dir}" "${SCRATCH_DIR}" "${pr_origin}"; then
-                jq -r '"    $\((.total_cost_usd // 0) * 100 | round / 100), \((.duration_ms // 0) / 1000 | round) s"' "${rep_dir}/envelope.json"
+                jq -r --slurpfile timing "${rep_dir}/timing.json" '"    $\((.total_cost_usd // 0) * 100 | round / 100), \($timing[0].wall_ms / 1000) s"' "${rep_dir}/envelope.json"
             else
                 failed["${approach}"]=$((failed["${approach}"] + 1))
             fi
             [[ -n "${SCRATCH_DIR}" ]] || continue
             if ! collect_transcripts "${SCRATCH_DIR}" "${rep_dir}" || ! remove_dirs "${SCRATCH_DIR}"; then
-                echo "Error: could not clear ${SCRATCH_DIR}, and the next review could read this one. Stopping." >&2
+                # A held-out fixture's stderr goes to a log.
+                echo "Error: could not clear ${SCRATCH_DIR}, and the next review could read this one. Stopping." >&3
                 exit 1
             fi
             ACTIVE_REP_DIR=""
@@ -478,13 +560,15 @@ parse_approaches() {
 }
 
 usage() {
-    echo "Usage: run-eval.sh --benchmark <id> | --all | --category <cat> | --sample"
+    echo "Usage: run-eval.sh --benchmark <id>[,<id>...] | --all | --category <cat> | --sample"
+    echo "       [--fixtures <root>] [--split tune|holdout|all]"
     echo "       [--approach <skill,code-review,baseline>] [--reps <n>] [--model <model>]"
     echo "       [--review-args \"<args>\"]"
 }
 
 main() {
     local mode="" target="" approaches=()
+    exec 3>&2
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -508,6 +592,20 @@ main() {
                 ;;
             --approach)
                 parse_approaches "${2:?--approach requires a value}" || exit 1
+                shift 2
+                ;;
+            --fixtures)
+                local root
+                root=$(cd "${2:?--fixtures requires a directory}" && pwd -P) || exit 1
+                use_fixture_root "${root}"
+                shift 2
+                ;;
+            --split)
+                SPLIT="${2:?--split requires a value}"
+                if [[ ! "${SPLIT}" =~ ^(tune|holdout|all)$ ]]; then
+                    echo "Error: --split takes tune, holdout, or all, not '${SPLIT}'" >&2
+                    exit 1
+                fi
                 shift 2
                 ;;
             --reps)
@@ -542,6 +640,10 @@ main() {
         usage >&2
         exit 1
     fi
+    if [[ "${SPLIT}" != "tune" && "${mode}" != "all" ]]; then
+        echo "Error: --split ${SPLIT} needs --all, because held-out fixtures run only as a whole set" >&2
+        exit 1
+    fi
 
     # Validate prerequisites
     if ! command -v claude > /dev/null 2>&1; then
@@ -558,28 +660,20 @@ main() {
         echo "Error: registry not found at ${REGISTRY}" >&2
         exit 1
     fi
+    read_fixtures || exit 1
 
     # Collect benchmark IDs to run
     local benchmarks=()
     case "${mode}" in
         single)
-            benchmarks=("${target}")
+            parse_benchmarks "${target}" || exit 1
             ;;
-        all)
-            while IFS= read -r id; do
-                benchmarks+=("${id}")
-            done < <(list_benchmarks)
-            ;;
-        category)
-            while IFS= read -r id; do
-                benchmarks+=("${id}")
-            done < <(list_benchmarks "${target}")
+        all | category)
+            mapfile -t benchmarks < <(list_benchmarks "${target}")
             ;;
         sample)
             local all_ids=()
-            while IFS= read -r id; do
-                all_ids+=("${id}")
-            done < <(list_benchmarks)
+            mapfile -t all_ids < <(list_benchmarks)
             if [[ ${#all_ids[@]} -eq 0 ]]; then
                 echo "No benchmarks found" >&2
                 exit 1
@@ -624,11 +718,12 @@ main() {
         write_manifest "${run_ids[${approach}]}" "${approach}" "${benchmarks[@]}"
         echo "Starting eval run: ${run_ids[${approach}]} (approach: ${approach})"
     done
-    echo "Benchmarks: ${benchmarks[*]}"
+    echo "Benchmarks: $(name_benchmarks "${benchmarks[@]}")"
     echo ""
 
+    local hidden_log="${RESULTS_DIR}/${run_ids[${approaches[0]}]}/held-out.log"
     for id in "${benchmarks[@]}"; do
-        run_benchmark "${id}" "${approaches[@]}"
+        run_for_fixture "${id}" "${hidden_log}" "Running" run_benchmark "${id}" "${approaches[@]}"
     done
 
     local any_failed=0
@@ -641,6 +736,9 @@ main() {
             any_failed=1
         fi
     done
+    if [[ ${any_failed} -ne 0 && ${HELD_OUT_COUNT} -gt 0 ]]; then
+        echo "${hidden_log} says what happened to the held-out fixtures" >&2
+    fi
     exit "${any_failed}"
 }
 

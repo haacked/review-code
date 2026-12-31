@@ -44,7 +44,8 @@ setup_file() {
     echo '{"expected_findings": []}' > "$BENCHMARKS/acme/pinned/answer-key.json"
     jq -n --arg source "$SOURCE" --arg base "$BASE" '{
         id: "pinned", name: "Names the bug", source_url: "https://github.com/Acme/Widgets/pull/7",
-        frozen_diff: true, source_sha: $source, base_sha: $base
+        frozen_diff: true, source_sha: $source, base_sha: $base,
+        kind: "healthy", origin: "handwritten", split: "tune"
     }' > "$BENCHMARKS/acme/pinned/metadata.json"
     jq -n '{version: 1, benchmarks: [{id: "pinned", category: "acme"}]}' > "$BENCHMARKS/registry.json"
 
